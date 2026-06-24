@@ -70,6 +70,13 @@ int main() {
 
   svr.Get("/api/posts/:slug", [](const httplib::Request &req, httplib::Response &res) {
     std::string slug = req.path_params.at("slug");
+    for (unsigned char c : slug) {
+      if (!std::isalpha(c) && !std::isdigit(c) && c != '-') {
+        res.status = 404;
+        res.set_content("not found", "text/plain");
+        return;
+      }
+    }
     std::string content = read_file(CONTENT_DIR + "/posts/" + slug + ".md");
     if (content.empty()) {
       res.status = 404;
@@ -115,6 +122,13 @@ int main() {
 
   svr.Get("/api/reactions/:slug", [](const httplib::Request &req, httplib::Response &res) {
   std::string slug = req.path_params.at("slug");
+  for (unsigned char c : slug) {
+    if (!std::isalpha(c) && !std::isdigit(c) && c != '-') {
+      res.status = 404;
+      res.set_content("not found", "text/plain");
+      return;
+    }
+  }
   std::string ip_hash = hash_ip(get_client_ip(req));
 
   sqlite3 *db = nullptr;
@@ -160,6 +174,13 @@ int main() {
 
   svr.Post("/api/reactions/:slug", [](const httplib::Request &req, httplib::Response &res) {
   std::string slug = req.path_params.at("slug");
+  for (unsigned char c : slug) {
+    if (!std::isalpha(c) && !std::isdigit(c) && c != '-') {
+      res.status = 404;
+      res.set_content("not found", "text/plain");
+      return;
+    }
+  }
   std::string ip_hash = hash_ip(get_client_ip(req));
 
   sqlite3 *db = nullptr;
