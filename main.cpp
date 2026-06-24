@@ -5,34 +5,36 @@
 #include <sqlite3.h>
 #include <ctime>
 #include <iomanip>
+#include <cctype>
 #include <openssl/evp.h>
 
-const std::string CONTENT_DIR = "/content";
-const std::string REACTIONS_DB = "/data/reactions.db";
+const std::string content_dir = "/content";
+const std::string reactions_db_path = "/data/reactions.db";
+const int server_port = 3050;
 
 std::string read_file(const std::string &path) {
   std::ifstream file(path);
   if (!file.is_open()) return "";
-  std::stringstream buf;
-  buf << file.rdbuf();
-  return buf.str();
+  std::stringstream buffer;
+  buffer << file.rdbuf();
+  return buffer.str();
 }
 
 std::string hash_ip(const std::string &ip) {
-  unsigned char hash[EVP_MAX_MD_SIZE];
-  unsigned int hash_len = 0;
+  unsigned char digest_bytes[EVP_MAX_MD_SIZE];
+  unsigned int digest_length = 0;
 
-  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
-  EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr);
-  EVP_DigestUpdate(ctx, ip.c_str(), ip.size());
-  EVP_DigestFinal_ex(ctx, hash, &hash_len);
-  EVP_MD_CTX_free(ctx);
+  EVP_MD_CTX *digest_ctx = EVP_MD_CTX_new();
+  EVP_DigestInit_ex(digest_ctx, EVP_sha256(), nullptr);
+  EVP_DigestUpdate(digest_ctx, ip.c_str(), ip.size());
+  EVP_DigestFinal_ex(digest_ctx, digest_bytes, &digest_length);
+  EVP_MD_CTX_free(digest_ctx);
 
-  std::stringstream hex_stream;
-  for (unsigned int i = 0; i < hash_len; i++) {
-    hex_stream << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(hash[i]);
+  std::stringstream hex_digest;
+  for (unsigned int i = 0; i < digest_length; i++) {
+    hex_digest << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(digest_bytes[i]);
   }
-  return hex_stream.str();
+  return hex_digest.str();
 }
 
 std::string get_client_ip(const httplib::Request &req) {
@@ -43,149 +45,121 @@ std::string get_client_ip(const httplib::Request &req) {
   return req.remote_addr;
 }
 
-int main() {
-  std::cout.setf(std::ios::unitbuf);
-  std::cout << "Content dir: " << CONTENT_DIR << "\n";
-
-  httplib::Server svr;
-  svr.set_default_headers({
-    {"Access-Control-Allow-Origin", "*"},
-    {"Access-Control-Allow-Methods", "GET, POST"},
-    {"Access-Control-Allow-Headers", "Content-Type"}
-  });
-
-  svr.Get("/health", [](const httplib::Request &, httplib::Response &res) {
-    res.set_content("ok", "text/plain");
-  });
-
-  svr.Get("/api/posts", [](const httplib::Request &, httplib::Response &res) {
-    std::string content = read_file(CONTENT_DIR + "/posts/index.json");
-    if (content.empty()) {
-      res.status = 404;
-      res.set_content("not found", "text/plain");
-      return;
-    }
-    res.set_content(content, "application/json");
-  });
-
-  svr.Get("/api/posts/:slug", [](const httplib::Request &req, httplib::Response &res) {
-    std::string slug = req.path_params.at("slug");
-    for (unsigned char c : slug) {
-      if (!std::isalpha(c) && !std::isdigit(c) && c != '-') {
-        res.status = 404;
-        res.set_content("not found", "text/plain");
-        return;
-      }
-    }
-    std::string content = read_file(CONTENT_DIR + "/posts/" + slug + ".md");
-    if (content.empty()) {
-      res.status = 404;
-      res.set_content("not found", "text/plain");
-      return;
-    }
-    res.set_content(content, "text/markdown");
-  });
-
-  svr.Get("/api/notes", [](const httplib::Request &, httplib::Response &res) {
-    std::string content = read_file(CONTENT_DIR + "/notes.json");
-    if (content.empty()) {
-      res.status = 404;
-      res.set_content("not found", "text/plain");
-      return;
-    }
-    res.set_content(content, "application/json");
-  });
-
-  {
-    sqlite3 *db = nullptr;
-    int open_status = sqlite3_open(REACTIONS_DB.c_str(), &db);
-    if (open_status != SQLITE_OK) {
-      std::cerr << "Failed to open reactions db: " << sqlite3_errmsg(db) << "\n";
-    } else {
-      const char *create_sql_tables = R"(
-        CREATE TABLE IF NOT EXISTS reaction_log (
-          slug       TEXT NOT NULL,
-          ip_hash    TEXT NOT NULL,
-          reacted_at INTEGER NOT NULL,
-          PRIMARY KEY (slug, ip_hash)
-        );
-      )";
-      char *error_msg = nullptr;
-      int exec_status = sqlite3_exec(db, create_sql_tables, nullptr, nullptr, &error_msg);
-      if (exec_status != SQLITE_OK) {
-        std::cerr << "Failed to create tables: " << error_msg << "\n";
-        sqlite3_free(error_msg);
-      }
-    }
-    sqlite3_close(db);
-  }
-
-  svr.Get("/api/reactions/:slug", [](const httplib::Request &req, httplib::Response &res) {
-  std::string slug = req.path_params.at("slug");
+bool is_valid_slug(const std::string &slug) {
   for (unsigned char c : slug) {
-    if (!std::isalpha(c) && !std::isdigit(c) && c != '-') {
-      res.status = 404;
-      res.set_content("not found", "text/plain");
-      return;
+    if (!std::isalpha(c) && !std::isdigit(c) && c != '-') return false;
+  }
+  return true;
+}
+
+void manage_health_route(const httplib::Request &req, httplib::Response &res) {
+  res.set_content("ok", "text/plain");
+}
+
+void manage_posts_index_route(const httplib::Request &req, httplib::Response &res) {
+  std::string posts_index_json = read_file(content_dir + "/posts/index.json");
+  if (posts_index_json.empty()) {
+    res.status = 404;
+    res.set_content("not found", "text/plain");
+    return;
+  }
+  res.set_content(posts_index_json, "application/json");
+}
+
+void manage_post_by_slug_route(const httplib::Request &req, httplib::Response &res) {
+  std::string slug = req.path_params.at("slug");
+  if (!is_valid_slug(slug)) {
+    res.status = 404;
+    res.set_content("not found", "text/plain");
+    return;
+  }
+
+  std::string post_markdown = read_file(content_dir + "/posts/" + slug + ".md");
+  if (post_markdown.empty()) {
+    res.status = 404;
+    res.set_content("not found", "text/plain");
+    return;
+  }
+  res.set_content(post_markdown, "text/markdown");
+}
+
+void manage_notes_route(const httplib::Request &req, httplib::Response &res) {
+  std::string notes_json = read_file(content_dir + "/notes.json");
+  if (notes_json.empty()) {
+    res.status = 404;
+    res.set_content("not found", "text/plain");
+    return;
+  }
+  res.set_content(notes_json, "application/json");
+}
+
+bool reaction_exists(sqlite3 *db, const std::string &slug, const std::string &ip_hash) {
+  bool exists = false;
+  sqlite3_stmt *exists_stmt = nullptr;
+  const char *exists_sql = "SELECT 1 FROM reaction_log WHERE slug = ? AND ip_hash = ?";
+  if (sqlite3_prepare_v2(db, exists_sql, -1, &exists_stmt, nullptr) == SQLITE_OK) {
+    sqlite3_bind_text(exists_stmt, 1, slug.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(exists_stmt, 2, ip_hash.c_str(), -1, SQLITE_TRANSIENT);
+    exists = sqlite3_step(exists_stmt) == SQLITE_ROW;
+  }
+  sqlite3_finalize(exists_stmt);
+  return exists;
+}
+
+int count_reactions(sqlite3 *db, const std::string &slug) {
+  int reaction_count = 0;
+  sqlite3_stmt *count_stmt = nullptr;
+  const char *count_sql = "SELECT COUNT(*) FROM reaction_log WHERE slug = ?";
+  if (sqlite3_prepare_v2(db, count_sql, -1, &count_stmt, nullptr) == SQLITE_OK) {
+    sqlite3_bind_text(count_stmt, 1, slug.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(count_stmt) == SQLITE_ROW) {
+      reaction_count = sqlite3_column_int(count_stmt, 0);
     }
   }
+  sqlite3_finalize(count_stmt);
+  return reaction_count;
+}
+
+void manage_reactions_get_route(const httplib::Request &req, httplib::Response &res) {
+  std::string slug = req.path_params.at("slug");
+  if (!is_valid_slug(slug)) {
+    res.status = 404;
+    res.set_content("not found", "text/plain");
+    return;
+  }
+
   std::string ip_hash = hash_ip(get_client_ip(req));
 
   sqlite3 *db = nullptr;
-  if (sqlite3_open(REACTIONS_DB.c_str(), &db) != SQLITE_OK) {
-    std::cerr << "Failed to open reactions db: " << sqlite3_errmsg(db) << "\n";
+  if (sqlite3_open(reactions_db_path.c_str(), &db) != SQLITE_OK) {
     sqlite3_close(db);
     res.status = 500;
     res.set_content(R"({"error":"db_open_failed"})", "application/json");
     return;
   }
 
-  bool reacted = false;
-  sqlite3_stmt *exists_stmt = nullptr;
-  const char *exists_sql = "SELECT 1 FROM reaction_log WHERE slug = ? AND ip_hash = ?";
-  if (sqlite3_prepare_v2(db, exists_sql, -1, &exists_stmt, nullptr) == SQLITE_OK) {
-    sqlite3_bind_text(exists_stmt, 1, slug.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(exists_stmt, 2, ip_hash.c_str(), -1, SQLITE_TRANSIENT);
-    reacted = sqlite3_step(exists_stmt) == SQLITE_ROW;
-  } else {
-    std::cerr << "Failed to prepare exists check: " << sqlite3_errmsg(db) << "\n";
-  }
-  sqlite3_finalize(exists_stmt);
-
-  int count = 0;
-  sqlite3_stmt *count_stmt = nullptr;
-  const char *count_sql = "SELECT COUNT(*) FROM reaction_log WHERE slug = ?";
-  if (sqlite3_prepare_v2(db, count_sql, -1, &count_stmt, nullptr) == SQLITE_OK) {
-    sqlite3_bind_text(count_stmt, 1, slug.c_str(), -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(count_stmt) == SQLITE_ROW) {
-      count = sqlite3_column_int(count_stmt, 0);
-    }
-  } else {
-    std::cerr << "Failed to prepare count: " << sqlite3_errmsg(db) << "\n";
-  }
-  sqlite3_finalize(count_stmt);
+  bool reacted = reaction_exists(db, slug, ip_hash);
+  int reaction_count = count_reactions(db, slug);
   sqlite3_close(db);
 
   res.set_content(
-    "{\"slug\":\"" + slug + "\",\"count\":" + std::to_string(count) +
+    "{\"slug\":\"" + slug + "\",\"count\":" + std::to_string(reaction_count) +
       ",\"reacted\":" + (reacted ? "true" : "false") + "}",
     "application/json");
-});
+}
 
-  svr.Post("/api/reactions/:slug", [](const httplib::Request &req, httplib::Response &res) {
+void manage_reactions_post_route(const httplib::Request &req, httplib::Response &res) {
   std::string slug = req.path_params.at("slug");
-  for (unsigned char c : slug) {
-    if (!std::isalpha(c) && !std::isdigit(c) && c != '-') {
-      res.status = 404;
-      res.set_content("not found", "text/plain");
-      return;
-    }
+  if (!is_valid_slug(slug)) {
+    res.status = 404;
+    res.set_content("not found", "text/plain");
+    return;
   }
+
   std::string ip_hash = hash_ip(get_client_ip(req));
 
   sqlite3 *db = nullptr;
-  if (sqlite3_open(REACTIONS_DB.c_str(), &db) != SQLITE_OK) {
-    std::cerr << "Failed to open reactions db: " << sqlite3_errmsg(db) << "\n";
+  if (sqlite3_open(reactions_db_path.c_str(), &db) != SQLITE_OK) {
     sqlite3_close(db);
     res.status = 500;
     res.set_content(R"({"error":"db_open_failed"})", "application/json");
@@ -194,18 +168,7 @@ int main() {
 
   sqlite3_exec(db, "BEGIN TRANSACTION;", nullptr, nullptr, nullptr);
 
-  bool already_reacted = false;
-  sqlite3_stmt *exists_stmt = nullptr;
-  const char *exists_sql = "SELECT 1 FROM reaction_log WHERE slug = ? AND ip_hash = ?";
-  if (sqlite3_prepare_v2(db, exists_sql, -1, &exists_stmt, nullptr) == SQLITE_OK) {
-    sqlite3_bind_text(exists_stmt, 1, slug.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(exists_stmt, 2, ip_hash.c_str(), -1, SQLITE_TRANSIENT);
-    already_reacted = sqlite3_step(exists_stmt) == SQLITE_ROW;
-  } else {
-    std::cerr << "Failed to prepare exists check: " << sqlite3_errmsg(db) << "\n";
-  }
-  sqlite3_finalize(exists_stmt);
-
+  bool already_reacted = reaction_exists(db, slug, ip_hash);
   bool reacted;
 
   if (already_reacted) {
@@ -214,11 +177,7 @@ int main() {
     if (sqlite3_prepare_v2(db, delete_sql, -1, &delete_stmt, nullptr) == SQLITE_OK) {
       sqlite3_bind_text(delete_stmt, 1, slug.c_str(), -1, SQLITE_TRANSIENT);
       sqlite3_bind_text(delete_stmt, 2, ip_hash.c_str(), -1, SQLITE_TRANSIENT);
-      if (sqlite3_step(delete_stmt) != SQLITE_DONE) {
-        std::cerr << "Failed to delete reaction log: " << sqlite3_errmsg(db) << "\n";
-      }
-    } else {
-      std::cerr << "Failed to prepare delete: " << sqlite3_errmsg(db) << "\n";
+      sqlite3_step(delete_stmt);
     }
     sqlite3_finalize(delete_stmt);
     reacted = false;
@@ -229,11 +188,7 @@ int main() {
       sqlite3_bind_text(insert_stmt, 1, slug.c_str(), -1, SQLITE_TRANSIENT);
       sqlite3_bind_text(insert_stmt, 2, ip_hash.c_str(), -1, SQLITE_TRANSIENT);
       sqlite3_bind_int64(insert_stmt, 3, static_cast<sqlite3_int64>(std::time(nullptr)));
-      if (sqlite3_step(insert_stmt) != SQLITE_DONE) {
-        std::cerr << "Failed to insert reaction log: " << sqlite3_errmsg(db) << "\n";
-      }
-    } else {
-      std::cerr << "Failed to prepare insert: " << sqlite3_errmsg(db) << "\n";
+      sqlite3_step(insert_stmt);
     }
     sqlite3_finalize(insert_stmt);
     reacted = true;
@@ -241,24 +196,50 @@ int main() {
 
   sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr);
 
-  int count = 0;
-  sqlite3_stmt *count_stmt = nullptr;
-  const char *count_sql = "SELECT COUNT(*) FROM reaction_log WHERE slug = ?";
-  if (sqlite3_prepare_v2(db, count_sql, -1, &count_stmt, nullptr) == SQLITE_OK) {
-    sqlite3_bind_text(count_stmt, 1, slug.c_str(), -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(count_stmt) == SQLITE_ROW) {
-      count = sqlite3_column_int(count_stmt, 0);
-    }
-  }
-  sqlite3_finalize(count_stmt);
+  int reaction_count = count_reactions(db, slug);
   sqlite3_close(db);
 
   res.set_content(
-    "{\"slug\":\"" + slug + "\",\"count\":" + std::to_string(count) +
+    "{\"slug\":\"" + slug + "\",\"count\":" + std::to_string(reaction_count) +
       ",\"reacted\":" + (reacted ? "true" : "false") + "}",
     "application/json");
-});
+}
 
-  std::cout << "Server running on port 3050\n";
-  svr.listen("0.0.0.0", 3050);
+void init_reactions_db() {
+  sqlite3 *db = nullptr;
+  if (sqlite3_open(reactions_db_path.c_str(), &db) != SQLITE_OK) {
+    sqlite3_close(db);
+    return;
+  }
+
+  const char *create_reaction_log_table_sql = R"(
+    CREATE TABLE IF NOT EXISTS reaction_log (
+      slug       TEXT NOT NULL,
+      ip_hash    TEXT NOT NULL,
+      reacted_at INTEGER NOT NULL,
+      PRIMARY KEY (slug, ip_hash)
+    );
+  )";
+  sqlite3_exec(db, create_reaction_log_table_sql, nullptr, nullptr, nullptr);
+  sqlite3_close(db);
+}
+
+int main() {
+  init_reactions_db();
+
+  httplib::Server svr;
+  svr.set_default_headers({
+    {"Access-Control-Allow-Origin", "*"},
+    {"Access-Control-Allow-Methods", "GET, POST"},
+    {"Access-Control-Allow-Headers", "Content-Type"}
+  });
+
+  svr.Get("/health", manage_health_route);
+  svr.Get("/api/posts", manage_posts_index_route);
+  svr.Get("/api/posts/:slug", manage_post_by_slug_route);
+  svr.Get("/api/notes", manage_notes_route);
+  svr.Get("/api/reactions/:slug", manage_reactions_get_route);
+  svr.Post("/api/reactions/:slug", manage_reactions_post_route);
+
+  svr.listen("0.0.0.0", server_port);
 }
