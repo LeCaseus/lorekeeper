@@ -224,6 +224,61 @@ void init_reactions_db() {
   sqlite3_close(db);
 }
 
+void sitemap_route(const httplib::Request &req, httplib::Response &res) {
+    const std::string base_url = "https://cheztervargas.xyz";
+
+    std::string index_json_content = read_file(content_dir + "/posts/index.json");
+    if (index_json_content.empty()) {
+        res.status = 500;
+        res.set_content("sitemap generation failed", "text/plain");
+        return;
+    }
+
+    std::ostringstream xml;
+    xml << R"(<?xml version="1.0" encoding="UTF-8"?>)" << "\n";
+    xml << R"(<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">)" << "\n";
+    xml << "  <url>\n    <loc>" << base_url << "/</loc>\n  </url>\n";
+    xml << "  <url>\n    <loc>" << base_url << "/blog.html</loc>\n  </url>\n";
+
+    size_t search_pos = 0;
+    while (true) {
+      size_t object_start = index_json_content.find('{', search_pos);
+      if (object_start == std::string::npos) break;
+      size_t object_end = index_json_content.find('}', object_start);
+      if (object_end == std::string::npos) break;
+
+      std::string post_chunk = index_json_content.substr(object_start, object_end - object_start);
+
+      std::string slug_key = "\"slug\": \"";
+      std::string date_key = "\"date\": \"";
+
+      size_t slug_key_pos = post_chunk.find(slug_key);
+      size_t date_key_pos = post_chunk.find(date_key);
+
+      if (slug_key_pos != std::string::npos && date_key_pos != std::string::npos) {
+        size_t slug_value_start = slug_key_pos + slug_key.size();
+        size_t slug_value_end = post_chunk.find('"', slug_value_start);
+
+        size_t date_value_start = date_key_pos + date_key.size();
+        size_t date_value_end = post_chunk.find('"', date_value_start);
+
+        if (slug_value_end != std::string::npos && date_value_end != std::string::npos) {
+          std::string slug = post_chunk.substr(slug_value_start, slug_value_end - slug_value_start);
+          std::string date = post_chunk.substr(date_value_start, date_value_end - date_value_start);
+
+          xml << "  <url>\n";
+          xml << "    <loc>" << base_url << "/blog/" << slug << "</loc>\n";
+          xml << "    <lastmod>" << date << "</lastmod>\n";
+          xml << "  </url>\n";
+        }
+      }
+      search_pos = object_end + 1;
+    }
+
+    xml << "</urlset>";
+    res.set_content(xml.str(), "application/xml; charset=utf-8");
+}
+
 int main() {
   init_reactions_db();
 
@@ -240,6 +295,7 @@ int main() {
   svr.Get("/api/notes", manage_notes_route);
   svr.Get("/api/reactions/:slug", manage_reactions_get_route);
   svr.Post("/api/reactions/:slug", manage_reactions_post_route);
+  svr.Get("/sitemap.xml", sitemap_route);
 
   svr.listen("0.0.0.0", server_port);
 }
