@@ -225,7 +225,7 @@ void init_reactions_db() {
 }
 
 void sitemap_route(const httplib::Request &req, httplib::Response &res) {
-    const std::string base_url = "https://cheztervargas.xyz";
+    const std::string base_url = "https://cheztervargas.com";
 
     std::string index_json_content = read_file(content_dir + "/posts/index.json");
     if (index_json_content.empty()) {
