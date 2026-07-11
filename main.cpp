@@ -20,6 +20,54 @@ std::string read_file(const std::string &path) {
   return buffer.str();
 }
 
+std::string xml_escape(const std::string& input) {
+    std::string output;
+    output.reserve(input.size());
+
+    for (char c : input) {
+        switch (c) {
+            case '&':
+                output += "&amp;";
+                break;
+            case '<':
+                output += "&lt;";
+                break;
+            case '>':
+                output += "&gt;";
+                break;
+            case '"':
+                output += "&quot;";
+                break;
+            case '\'':
+                output += "&apos;";
+                break;
+            default:
+                output += c;
+        }
+    }
+
+    return output;
+}
+
+std::string to_rfc822(const std::string& iso_date) {
+  std::tm tm = {};
+
+  std::istringstream ss(iso_date);
+  ss >> std::get_time(&tm, "%Y-%m-%d");
+
+  if (ss.fail())
+    return "";
+
+  tm.tm_hour = 0;
+  tm.tm_min = 0;
+  tm.tm_sec = 0;
+
+  std::ostringstream out;
+  out << std::put_time(&tm, "%a, %d %b %Y %H:%M:%S GMT");
+
+  return out.str();
+}
+
 std::string hash_ip(const std::string &ip) {
   unsigned char digest_bytes[EVP_MAX_MD_SIZE];
   unsigned int digest_length = 0;
@@ -279,6 +327,88 @@ void sitemap_route(const httplib::Request &req, httplib::Response &res) {
     res.set_content(xml.str(), "application/xml; charset=utf-8");
 }
 
+void rss_route(const httplib::Request &req, httplib::Response &res) {
+  const std::string base_url = "https://cheztervargas.com";
+
+  std::string index_json_content = read_file(content_dir + "/posts/index.json");
+  if (index_json_content.empty()) {
+    res.status = 500;
+    res.set_content("feed generation failed", "text/plain");
+    return;
+  }
+
+  std::ostringstream xml;
+
+  xml << R"(<?xml version="1.0" encoding="UTF-8"?>)" << "\n";
+  xml << R"(<rss version="2.0">)" << "\n";
+  xml << "<channel>\n";
+  xml << "<title>Chezter's Readings</title>\n";
+  xml << "<link>" << base_url << "/blog.html</link>\n";
+  xml << "<description>Creative non-fiction and Personal essays</description>\n";
+  xml << "<language>en-us</language>\n";
+
+  size_t search_pos = 0;
+
+  while (true) {
+    size_t object_start = index_json_content.find('{', search_pos);
+    if (object_start == std::string::npos) break;
+
+    size_t object_end = index_json_content.find('}', object_start);
+    if (object_end == std::string::npos) break;
+
+    std::string post_chunk =
+      index_json_content.substr(object_start, object_end - object_start);
+
+    auto extract = [&](const std::string &key) -> std::string {
+      std::string pattern = "\"" + key + "\": \"";
+      auto p = post_chunk.find(pattern);
+      if (p == std::string::npos)
+        return "";
+      p += pattern.size();
+
+      std::string value;
+        while (p < post_chunk.size() && post_chunk[p] != '"') {
+          if (post_chunk[p] == '\\' && p + 1 < post_chunk.size()) {
+            char next = post_chunk[p + 1];
+            if (next == '"' || next == '\\') {
+              value += next;
+              p += 2;
+              continue;
+            }
+          }
+          value += post_chunk[p];
+          p++;
+        }
+        return value;
+    };
+
+        std::string slug = extract("slug");
+        std::string title = extract("title");
+        std::string date = extract("date");
+        std::string summary = extract("summary");
+        
+        if (!slug.empty()) {
+          std::string url = base_url + "/blog/" + slug;
+
+          xml << "<item>\n";
+          xml << "<title>" << xml_escape(title) << "</title>\n";
+          xml << "<link>" << url << "</link>\n";
+          xml << "<guid>" << url << "</guid>\n";
+          xml << "<pubDate>" << to_rfc822(date) << "</pubDate>\n";
+          if (!summary.empty()) {
+            xml << "<description><![CDATA[" << summary << "]]></description>\n";
+          }
+          xml << "</item>\n";
+        }
+        search_pos = object_end + 1;
+  }
+
+  xml << "</channel>\n";
+  xml << "</rss>";
+
+  res.set_content(xml.str(), "application/xml; charset=utf-8");
+}
+
 int main() {
   init_reactions_db();
 
@@ -296,6 +426,7 @@ int main() {
   svr.Get("/api/reactions/:slug", manage_reactions_get_route);
   svr.Post("/api/reactions/:slug", manage_reactions_post_route);
   svr.Get("/sitemap.xml", sitemap_route);
+  svr.Get("/feed.xml", rss_route);
 
   svr.listen("0.0.0.0", server_port);
 }
