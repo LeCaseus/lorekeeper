@@ -7,6 +7,7 @@ WORKDIR /build
 COPY httplib.h .
 COPY main.cpp .
 COPY CMakeLists.txt .
+COPY vendor vendor
 
 RUN cmake -B build && cmake --build build
 
