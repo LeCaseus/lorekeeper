@@ -63,17 +63,67 @@ std::string to_rfc822(const std::string& iso_date) {
   std::tm tm = {};
 
   std::istringstream ss(iso_date);
-  ss >> std::get_time(&tm, "%Y-%m-%d");
+  bool has_time_component = iso_date.find('T') != std::string::npos;
 
+  if (!has_time_component) {
+    ss >> std::get_time(&tm, "%Y-%m-%d");
+    if (ss.fail())
+      return "";
+
+    tm.tm_hour = 0;
+    tm.tm_min = 0;
+    tm.tm_sec = 0;
+
+    std::time_t t = timegm(&tm);
+    std::tm* utc = std::gmtime(&t);
+    if (!utc)
+      return "";
+
+    std::ostringstream out;
+    out << std::put_time(utc, "%a, %d %b %Y %H:%M:%S GMT");
+    return out.str();
+  }
+  ss >> std::get_time(&tm, "%Y-%m-%dT%H:%M");
   if (ss.fail())
     return "";
 
-  tm.tm_hour = 0;
-  tm.tm_min = 0;
-  tm.tm_sec = 0;
+  if (ss.peek() == ':') {
+    ss.ignore(1);
+    int seconds;
+    ss >> seconds;
+    if (ss.fail() || (seconds < 0 || seconds > 60))
+      return "";
+    tm.tm_sec = seconds;
+  }
+
+  char sign;
+  int offset_hours;
+  char colon;
+  int offset_minutes;
+  
+  ss >> sign >> offset_hours >> colon >> offset_minutes;
+
+  if (ss.fail() || (sign != '+' && sign != '-') || colon != ':')
+    return "";
+
+  int offset_seconds = (offset_hours * 3600) + (offset_minutes * 60);
+
+  if (sign == '-')
+    offset_seconds = -offset_seconds;
+
+  // Convert the parsed date/time as if it were UTC
+  std::time_t t = timegm(&tm);
+
+  // Adjust for the original timezone offset
+  t -= offset_seconds;
+
+  std::tm* utc = std::gmtime(&t);
+
+  if (!utc)
+    return "";
 
   std::ostringstream out;
-  out << std::put_time(&tm, "%a, %d %b %Y %H:%M:%S GMT");
+  out << std::put_time(utc, "%a, %d %b %Y %H:%M:%S GMT");
 
   return out.str();
 }
