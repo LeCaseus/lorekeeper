@@ -643,53 +643,33 @@ void manage_guestbook_reply_route(const httplib::Request &req, httplib::Response
 
 void sitemap_route(const httplib::Request &req, httplib::Response &res) {
     const std::string base_url = "https://cheztervargas.com";
-
     std::string index_json_content = read_file(content_dir + "/posts/index.json");
     if (index_json_content.empty()) {
         res.status = 500;
         res.set_content("sitemap generation failed", "text/plain");
         return;
     }
-
+    nlohmann::json posts = nlohmann::json::parse(index_json_content);
+    std::sort(posts.begin(), posts.end(), [](const nlohmann::json& a, const nlohmann::json& b) {
+      return a["date"].get<std::string>() > b["date"].get<std::string>();
+    });
     std::ostringstream xml;
     xml << R"(<?xml version="1.0" encoding="UTF-8"?>)" << "\n";
     xml << R"(<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">)" << "\n";
     xml << "  <url>\n    <loc>" << base_url << "/</loc>\n  </url>\n";
     xml << "  <url>\n    <loc>" << base_url << "/blog.html</loc>\n  </url>\n";
+    xml << "  <url>\n    <loc>" << base_url << "/privacy.html</loc>\n  </url>\n";
+    xml << "  <url>\n    <loc>" << base_url << "/sitemap.html</loc>\n  </url>\n";
+    xml << "  <url>\n    <loc>" << base_url << "/guestbook.html</loc>\n  </url>\n";
 
-    size_t search_pos = 0;
-    while (true) {
-      size_t object_start = index_json_content.find('{', search_pos);
-      if (object_start == std::string::npos) break;
-      size_t object_end = index_json_content.find('}', object_start);
-      if (object_end == std::string::npos) break;
-
-      std::string post_chunk = index_json_content.substr(object_start, object_end - object_start);
-
-      std::string slug_key = "\"slug\": \"";
-      std::string date_key = "\"date\": \"";
-
-      size_t slug_key_pos = post_chunk.find(slug_key);
-      size_t date_key_pos = post_chunk.find(date_key);
-
-      if (slug_key_pos != std::string::npos && date_key_pos != std::string::npos) {
-        size_t slug_value_start = slug_key_pos + slug_key.size();
-        size_t slug_value_end = post_chunk.find('"', slug_value_start);
-
-        size_t date_value_start = date_key_pos + date_key.size();
-        size_t date_value_end = post_chunk.find('"', date_value_start);
-
-        if (slug_value_end != std::string::npos && date_value_end != std::string::npos) {
-          std::string slug = post_chunk.substr(slug_value_start, slug_value_end - slug_value_start);
-          std::string date = post_chunk.substr(date_value_start, date_value_end - date_value_start);
-
-          xml << "  <url>\n";
-          xml << "    <loc>" << base_url << "/blog/" << slug << "</loc>\n";
-          xml << "    <lastmod>" << date << "</lastmod>\n";
-          xml << "  </url>\n";
-        }
-      }
-      search_pos = object_end + 1;
+    for (const auto &post : posts) {
+      std::string slug = post.value("slug", "");
+      std::string date = post.value("date", "");
+      if (slug.empty()) continue;
+      xml << "  <url>\n";
+      xml << "    <loc>" << base_url << "/blog/" << slug << "</loc>\n";
+      xml << "    <lastmod>" << date << "</lastmod>\n";
+      xml << "  </url>\n";
     }
 
     xml << "</urlset>";
@@ -698,16 +678,18 @@ void sitemap_route(const httplib::Request &req, httplib::Response &res) {
 
 void rss_route(const httplib::Request &req, httplib::Response &res) {
   const std::string base_url = "https://cheztervargas.com";
-
   std::string index_json_content = read_file(content_dir + "/posts/index.json");
   if (index_json_content.empty()) {
     res.status = 500;
     res.set_content("feed generation failed", "text/plain");
     return;
   }
+  nlohmann::json posts = nlohmann::json::parse(index_json_content);
+  std::sort(posts.begin(), posts.end(), [](const nlohmann::json& a, const nlohmann::json& b) {
+    return a["date"].get<std::string>() > b["date"].get<std::string>();
+  });
 
   std::ostringstream xml;
-
   xml << R"(<?xml version="1.0" encoding="UTF-8"?>)" << "\n";
   xml << R"(<rss version="2.0">)" << "\n";
   xml << "<channel>\n";
@@ -716,65 +698,28 @@ void rss_route(const httplib::Request &req, httplib::Response &res) {
   xml << "<description>Creative non-fiction and Personal essays</description>\n";
   xml << "<language>en-us</language>\n";
 
-  size_t search_pos = 0;
+  for (const auto &post : posts) {
+    std::string slug = post.value("slug", "");
+    std::string title = post.value("title", "");
+    std::string date = post.value("date", "");
+    std::string summary = post.value("summary", "");
 
-  while (true) {
-    size_t object_start = index_json_content.find('{', search_pos);
-    if (object_start == std::string::npos) break;
+    if (slug.empty()) continue;
 
-    size_t object_end = index_json_content.find('}', object_start);
-    if (object_end == std::string::npos) break;
-
-    std::string post_chunk =
-      index_json_content.substr(object_start, object_end - object_start);
-
-    auto extract = [&](const std::string &key) -> std::string {
-      std::string pattern = "\"" + key + "\": \"";
-      auto p = post_chunk.find(pattern);
-      if (p == std::string::npos)
-        return "";
-      p += pattern.size();
-
-      std::string value;
-        while (p < post_chunk.size() && post_chunk[p] != '"') {
-          if (post_chunk[p] == '\\' && p + 1 < post_chunk.size()) {
-            char next = post_chunk[p + 1];
-            if (next == '"' || next == '\\') {
-              value += next;
-              p += 2;
-              continue;
-            }
-          }
-          value += post_chunk[p];
-          p++;
-        }
-        return value;
-    };
-
-        std::string slug = extract("slug");
-        std::string title = extract("title");
-        std::string date = extract("date");
-        std::string summary = extract("summary");
-        
-        if (!slug.empty()) {
-          std::string url = base_url + "/blog/" + slug;
-
-          xml << "<item>\n";
-          xml << "<title>" << xml_escape(title) << "</title>\n";
-          xml << "<link>" << url << "</link>\n";
-          xml << "<guid>" << url << "</guid>\n";
-          xml << "<pubDate>" << to_rfc822(date) << "</pubDate>\n";
-          if (!summary.empty()) {
-            xml << "<description><![CDATA[" << summary << "]]></description>\n";
-          }
-          xml << "</item>\n";
-        }
-        search_pos = object_end + 1;
+    std::string url = base_url + "/blog/" + slug;
+    xml << "<item>\n";
+    xml << "<title>" << xml_escape(title) << "</title>\n";
+    xml << "<link>" << url << "</link>\n";
+    xml << "<guid>" << url << "</guid>\n";
+    xml << "<pubDate>" << to_rfc822(date) << "</pubDate>\n";
+    if (!summary.empty()) {
+      xml << "<description><![CDATA[" << summary << "]]></description>\n";
+    }
+    xml << "</item>\n";
   }
 
   xml << "</channel>\n";
   xml << "</rss>";
-
   res.set_content(xml.str(), "application/xml; charset=utf-8");
 }
 
