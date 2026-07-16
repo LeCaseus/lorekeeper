@@ -25,6 +25,7 @@ type Post struct {
 	Summary  string   `json:"summary"`
 	Tags     []string `json:"tags"`
 	ReadTime string   `json:"readTime"`
+	Pinned   bool     `json:"pinned,omitempty"`
 }
 
 var (
