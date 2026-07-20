@@ -8,7 +8,14 @@ find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(SQLite3 REQUIRED)
 
-add_executable(website_api main.cpp)
+add_executable(website_api
+  main.cpp
+  blog.cpp
+  reactions.cpp
+  guestbook.cpp
+  feed.cpp
+  sitemap.cpp
+)
 
 target_include_directories(website_api PRIVATE ${CMAKE_SOURCE_DIR})
-target_link_libraries(website_api PRIVATE Threads::Threads OpenSSL::SSL OpenSSL::Crypto SQLite3::SQLite3)
+target_link_libraries(website_api PRIVATE Threads::Threads OpenSSL::SSL OpenSSL::Crypto SQLite::SQLite3)

@@ -5,9 +5,15 @@ RUN dnf install -y cmake gcc-c++ openssl-devel sqlite-devel && dnf clean all
 
 WORKDIR /build
 COPY httplib.h .
-COPY main.cpp .
 COPY CMakeLists.txt .
 COPY vendor vendor
+COPY main.cpp .
+COPY lorekeeper.h .
+COPY blog.cpp .
+COPY reactions.cpp .
+COPY guestbook.cpp .
+COPY feed.cpp .
+COPY sitemap.cpp .
 
 RUN cmake -B build && cmake --build build
 
