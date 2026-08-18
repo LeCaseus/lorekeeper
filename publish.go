@@ -2,9 +2,7 @@ package main
 
 import (
 	"bufio"
-	"encoding/json"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -12,26 +10,13 @@ import (
 	"time"
 )
 
-const (
-	postsDir       = "/home/lecaseus/Notes/website/posts"
-	indexJSONPath  = "/home/lecaseus/Notes/website/posts/index.json"
-	wordsPerMinute = 250
-)
-
-type Post struct {
-	Slug     string   `json:"slug"`
-	Title    string   `json:"title"`
-	Date     string   `json:"date"`
-	Summary  string   `json:"summary"`
-	Tags     []string `json:"tags"`
-	ReadTime string   `json:"readTime"`
-	Pinned   bool     `json:"pinned,omitempty"`
-}
+const postsDir = "/home/lecaseus/selfhosted/www/content/posts"
 
 var (
 	nonAlnumSpace = regexp.MustCompile(`[^a-z0-9\s]`)
 	whitespace    = regexp.MustCompile(`\s+`)
 	extraDashes   = regexp.MustCompile(`-+`)
+	singleQuote   = regexp.MustCompile(`'`)
 )
 
 func main() {
@@ -66,15 +51,11 @@ func run(inputPath string) error {
 
 	title := strings.TrimSuffix(filepath.Base(absPath), ".md")
 	slug := slugify(title)
+	newPath := filepath.Join(postsDir, slug+".md")
 
-	posts, err := loadIndex()
-	if err != nil {
-		return fmt.Errorf("loading %s: %w", indexJSONPath, err)
-	}
-
-	for _, p := range posts {
-		if p.Slug == slug {
-			return fmt.Errorf("slug %q already exists (title: %q) — rename the file or check index.json", slug, p.Title)
+	if newPath != absPath {
+		if _, err := os.Stat(newPath); err == nil {
+			return fmt.Errorf("slug %q already exists at %s — rename the file or resolve the collision", slug, newPath)
 		}
 	}
 
@@ -85,30 +66,22 @@ func run(inputPath string) error {
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", absPath, err)
 	}
-	readTime := calcReadTime(string(body))
 
-	newPost := Post{
-		Slug:     slug,
-		Title:    title,
-		Date:     time.Now().Format("2006-01-02T15:04-07:00"),
-		Summary:  summary,
-		Tags:     tags,
-		ReadTime: readTime,
+	date := time.Now().Format("2006-01-02T15:04:05-07:00")
+	frontmatter := buildFrontmatter(title, slug, date, summary, tags)
+	content := frontmatter + string(body)
+
+	if err := writeAtomic(newPath, content); err != nil {
+		return fmt.Errorf("writing %s: %w", newPath, err)
 	}
 
-	posts = append(posts, newPost)
-
-	if err := writeIndex(posts); err != nil {
-		return fmt.Errorf("writing index.json: %w", err)
+	if newPath != absPath {
+		if err := os.Remove(absPath); err != nil {
+			return fmt.Errorf("wrote %s, but removing the old file %s failed: %w", newPath, absPath, err)
+		}
 	}
 
-	newPath := filepath.Join(postsDir, slug+".md")
-	if err := os.Rename(absPath, newPath); err != nil {
-		return fmt.Errorf("index.json was written, but renaming the file failed: %w", err)
-	}
-
-	fmt.Printf("published %q\n  slug: %s\n  file: %s\n  date: %s\n  readTime: %s\n",
-		title, slug, newPath, newPost.Date, newPost.ReadTime)
+	fmt.Printf("published %q\n  slug: %s\n  file: %s\n  date: %s\n", title, slug, newPath, date)
 	return nil
 }
 
@@ -120,16 +93,23 @@ func slugify(title string) string {
 	return strings.Trim(collapsed, "-")
 }
 
-func calcReadTime(body string) string {
-	words := len(strings.Fields(body))
-	minutes := int(math.Ceil(float64(words) / wordsPerMinute))
-	if minutes < 1 {
-		minutes = 1
+func buildFrontmatter(title, slug, date, summary string, tags []string) string {
+	var b strings.Builder
+	b.WriteString("---\n")
+	fmt.Fprintf(&b, "title: %s\n", title)
+	fmt.Fprintf(&b, "date: '%s'\n", date)
+	fmt.Fprintf(&b, "slug: %s\n", slug)
+	fmt.Fprintf(&b, "summary: '%s'\n", yamlSingleQuoteEscape(summary))
+	b.WriteString("tags:\n")
+	for _, tag := range tags {
+		fmt.Fprintf(&b, "- %s\n", tag)
 	}
-	if minutes == 1 {
-		return "1 min"
-	}
-	return fmt.Sprintf("%d mins", minutes)
+	b.WriteString("---\n\n")
+	return b.String()
+}
+
+func yamlSingleQuoteEscape(value string) string {
+	return singleQuote.ReplaceAllString(value, "''")
 }
 
 func prompt(label string) string {
@@ -154,28 +134,10 @@ func splitTags(raw string) []string {
 	return tags
 }
 
-func loadIndex() ([]Post, error) {
-	data, err := os.ReadFile(indexJSONPath)
-	if err != nil {
-		return nil, err
-	}
-	var posts []Post
-	if err := json.Unmarshal(data, &posts); err != nil {
-		return nil, fmt.Errorf("parse failed, index.json may be malformed — fix it by hand before retrying: %w", err)
-	}
-	return posts, nil
-}
-
-func writeIndex(posts []Post) error {
-	data, err := json.MarshalIndent(posts, "", "  ")
-	if err != nil {
+func writeAtomic(path, content string) error {
+	tmpPath := path + ".tmp"
+	if err := os.WriteFile(tmpPath, []byte(content), 0644); err != nil {
 		return err
 	}
-
-	tmpPath := indexJSONPath + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
-		return err
-	}
-
-	return os.Rename(tmpPath, indexJSONPath)
+	return os.Rename(tmpPath, path)
 }
