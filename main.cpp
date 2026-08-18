@@ -29,11 +29,8 @@ int main() {
   svr.Get("/health", get_health);
   svr.Get("/api/notes", get_notes);
 
-  blog::register_routes(svr);
   reactions::register_routes(svr);
   guestbook::register_routes(svr);
-  feed::register_routes(svr);
-  sitemap::register_routes(svr);
 
   svr.listen("0.0.0.0", server_port);
 }

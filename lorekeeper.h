@@ -11,10 +11,6 @@
 #include <sstream>
 #include <string>
 
-// ==================== config ====================
-// Env-overridable so a local run never has to touch the container's
-// live /content or /data paths.
-
 inline std::string env_or_default(const char *env_name, const std::string &fallback) {
   const char *value = std::getenv(env_name);
   return value ? std::string(value) : fallback;
@@ -25,11 +21,6 @@ inline const std::string reactions_db_path = env_or_default("LOREKEEPER_REACTION
 inline const std::string guestbook_db_path = env_or_default("LOREKEEPER_GUESTBOOK_DB", "/data/guestbook.db");
 inline const std::string site_base_url = env_or_default("LOREKEEPER_SITE_BASE_URL", "https://cheztervargas.com");
 inline const int server_port = std::stoi(env_or_default("LOREKEEPER_PORT", "3050"));
-
-// ==================== shared http/io utilities ====================
-// Small enough to live here as `inline` rather than needing their own .cpp —
-// `inline` is what makes it legal for this header to be included by every
-// route module's .cpp without the linker seeing duplicate definitions.
 
 inline std::string read_file(const std::string &path) {
   std::ifstream file(path);
@@ -86,10 +77,6 @@ inline bool is_valid_id(const std::string &id_str) {
   return true;
 }
 
-// ==================== sqlite RAII guard ====================
-// Opens on construction, closes on destruction — every route used to
-// hand-roll "open, check, close-on-every-early-return" before this existed.
-
 class sqlite_connection {
 public:
   explicit sqlite_connection(const std::string &db_path) {
@@ -111,15 +98,6 @@ private:
   bool opened_ok_ = false;
 };
 
-// ==================== route modules ====================
-// Each .cpp still owns its own implementation and internal (anonymous-
-// namespace) helpers — only the entry points main.cpp actually calls
-// live here.
-
-namespace blog {
-void register_routes(httplib::Server &svr);
-}
-
 namespace reactions {
 void init_db();
 void register_routes(httplib::Server &svr);
@@ -127,13 +105,5 @@ void register_routes(httplib::Server &svr);
 
 namespace guestbook {
 void init_db();
-void register_routes(httplib::Server &svr);
-}
-
-namespace feed {
-void register_routes(httplib::Server &svr);
-}
-
-namespace sitemap {
 void register_routes(httplib::Server &svr);
 }
