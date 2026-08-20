@@ -55,10 +55,10 @@ inline std::string hash_ip(const std::string &ip) {
 }
 
 inline std::string get_client_ip(const httplib::Request &req) {
-  std::string ip = req.get_header_value("CF-Connecting-IP");
-  if (!ip.empty()) return ip;
-  ip = req.get_header_value("X-Forwarded-For");
-  if (!ip.empty()) return ip;
+  auto real_ip_header = req.get_header_value("X-Real-IP");
+  if (!real_ip_header.empty()) {
+    return real_ip_header;
+  }
   return req.remote_addr;
 }
 
