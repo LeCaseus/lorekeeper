@@ -5,16 +5,6 @@ void get_health(const httplib::Request &req, httplib::Response &res) {
   res.set_content("ok", "text/plain");
 }
 
-void get_notes(const httplib::Request &req, httplib::Response &res) {
-  std::string notes_json = read_file(content_dir + "/notes.json");
-  if (notes_json.empty()) {
-    res.status = 404;
-    res.set_content("not found", "text/plain");
-    return;
-  }
-  res.set_content(notes_json, "application/json");
-}
-
 int main() {
   reactions::init_db();
   guestbook::init_db();
@@ -27,7 +17,6 @@ int main() {
   });
 
   svr.Get("/health", get_health);
-  svr.Get("/api/notes", get_notes);
 
   reactions::register_routes(svr);
   guestbook::register_routes(svr);
