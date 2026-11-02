@@ -1,0 +1,6 @@
+[Unit]
+Description=Check moderation queues (messages, webmentions) and notify
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/mod-notify.sh
