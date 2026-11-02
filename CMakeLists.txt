@@ -10,9 +10,8 @@ find_package(SQLite3 REQUIRED)
 
 add_executable(website_api
   main.cpp
-  reactions.cpp
-  guestbook.cpp
 )
 
 target_include_directories(website_api PRIVATE ${CMAKE_SOURCE_DIR})
+target_compile_definitions(website_api PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
 target_link_libraries(website_api PRIVATE Threads::Threads OpenSSL::SSL OpenSSL::Crypto SQLite::SQLite3)

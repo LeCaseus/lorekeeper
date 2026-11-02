@@ -8,9 +8,6 @@ COPY httplib.h .
 COPY CMakeLists.txt .
 COPY vendor vendor
 COPY main.cpp .
-COPY lorekeeper.h .
-COPY reactions.cpp .
-COPY guestbook.cpp .
 
 RUN cmake -B build && cmake --build build
 
