@@ -17,6 +17,9 @@ fetch() { curl -fsS --max-time 10 "${auth[@]}" "$1"; }
 
 notify() {
   local subject="$1" body="$2"
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send "$subject" "$body" || true
+  fi
   if [ -n "${SMTP_URL:-}" ]; then
     : "${MAIL_FROM:?set MAIL_FROM}" "${MAIL_TO:?set MAIL_TO}"
     printf 'From: %s\nTo: %s\nDate: %s\nSubject: %s\nContent-Type: text/plain; charset=utf-8\n\n%s\n' \
@@ -24,8 +27,6 @@ notify() {
       curl -fsS --max-time 20 --ssl-reqd "$SMTP_URL" \
         --user "${SMTP_USER:-}:${SMTP_PASS:-}" \
         --mail-from "$MAIL_FROM" --mail-rcpt "$MAIL_TO" -T -
-  elif command -v notify-send >/dev/null 2>&1; then
-    notify-send "$subject" "$body"
   fi
   echo "$subject: $body"
 }
