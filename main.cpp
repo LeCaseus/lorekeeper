@@ -2,16 +2,20 @@
 #include "vendor/nlohmann/json.hpp"
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <cctype>
+#include <cstdint>
 #include <cstdlib>
 #include <ctime>
 #include <iomanip>
+#include <netdb.h>
 #include <optional>
 #include <openssl/evp.h>
 #include <regex>
 #include <sqlite3.h>
 #include <sstream>
 #include <string>
+#include <sys/socket.h>
 
 using json = nlohmann::json;
 
@@ -244,18 +248,156 @@ ParsedUrl parse_url(const std::string &full_url) {
   return result;
 }
 
-std::optional<std::string> fetch_url_body(const std::string &target_url) {
-  ParsedUrl parsed = parse_url(target_url);
+bool is_public_ipv4(uint32_t address) {
+  uint8_t first_octet = address >> 24;
+  uint8_t second_octet = (address >> 16) & 0xff;
+  uint8_t third_octet = (address >> 8) & 0xff;
+
+  if (first_octet == 0 || first_octet == 10 || first_octet == 127 || first_octet >= 224) return false;
+  if (first_octet == 100 && second_octet >= 64 && second_octet <= 127) return false;
+  if (first_octet == 169 && second_octet == 254) return false;
+  if (first_octet == 172 && second_octet >= 16 && second_octet <= 31) return false;
+  if (first_octet == 192 && second_octet == 168) return false;
+  if (first_octet == 192 && second_octet == 0 && third_octet == 0) return false;
+  if (first_octet == 198 && (second_octet == 18 || second_octet == 19)) return false;
+  return true;
+}
+
+uint32_t read_ipv4_from_bytes(const uint8_t *bytes) {
+  return (uint32_t(bytes[0]) << 24) | (uint32_t(bytes[1]) << 16) | (uint32_t(bytes[2]) << 8) | bytes[3];
+}
+
+bool is_public_ipv6(const in6_addr &address) {
+  const uint8_t *bytes = address.s6_addr;
+
+  bool first_ten_bytes_zero = std::all_of(bytes, bytes + 10, [](uint8_t byte) { return byte == 0; });
+  bool is_v4_mapped = first_ten_bytes_zero && bytes[10] == 0xff && bytes[11] == 0xff;
+  bool is_v4_compatible = first_ten_bytes_zero && bytes[10] == 0 && bytes[11] == 0;
+  if (is_v4_mapped || is_v4_compatible) return is_public_ipv4(read_ipv4_from_bytes(bytes + 12));
+
+  bool is_nat64 = bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xff && bytes[3] == 0x9b;
+  if (is_nat64) return is_public_ipv4(read_ipv4_from_bytes(bytes + 12));
+
+  bool is_six_to_four = bytes[0] == 0x20 && bytes[1] == 0x02;
+  if (is_six_to_four) return is_public_ipv4(read_ipv4_from_bytes(bytes + 2));
+
+  if ((bytes[0] & 0xfe) == 0xfc) return false;
+  if (bytes[0] == 0xfe || bytes[0] == 0xff) return false;
+  if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00) return false;
+  if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0d && bytes[3] == 0xb8) return false;
+  return true;
+}
+
+bool is_public_socket_address(const sockaddr &address) {
+  if (address.sa_family == AF_INET) {
+    const auto &ipv4_address = reinterpret_cast<const sockaddr_in &>(address);
+    return is_public_ipv4(ntohl(ipv4_address.sin_addr.s_addr));
+  }
+  if (address.sa_family == AF_INET6) {
+    return is_public_ipv6(reinterpret_cast<const sockaddr_in6 &>(address).sin6_addr);
+  }
+  return false;
+}
+
+// Every resolved address must be public, so a host with one public and one private record is refused
+std::optional<std::string> resolve_public_address(const std::string &host) {
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+
+  addrinfo *resolved_list = nullptr;
+  if (getaddrinfo(host.c_str(), nullptr, &hints, &resolved_list) != 0) return std::nullopt;
+
+  std::optional<std::string> first_address;
+  bool all_public = true;
+  for (addrinfo *entry = resolved_list; entry; entry = entry->ai_next) {
+    if (!is_public_socket_address(*entry->ai_addr)) {
+      all_public = false;
+      break;
+    }
+    if (first_address) continue;
+
+    char numeric_address[NI_MAXHOST];
+    if (getnameinfo(entry->ai_addr, entry->ai_addrlen, numeric_address, sizeof(numeric_address), nullptr, 0,
+                    NI_NUMERICHOST) == 0) {
+      first_address = numeric_address;
+    }
+  }
+  freeaddrinfo(resolved_list);
+  return all_public ? first_address : std::nullopt;
+}
+
+struct FetchTarget {
+  std::string scheme;
+  std::string authority;
+  std::string host;
+  std::string path;
+};
+
+std::optional<FetchTarget> parse_fetch_target(const std::string &full_url) {
+  ParsedUrl parsed = parse_url(full_url);
   if (!parsed.parsed_ok) return std::nullopt;
+  if (parsed.scheme != "http" && parsed.scheme != "https") return std::nullopt;
+  if (parsed.host.find('@') != std::string::npos) return std::nullopt;
 
-  httplib::Client http_client(parsed.scheme + "://" + parsed.host);
-  http_client.set_follow_location(true);
-  http_client.set_connection_timeout(5);
-  http_client.set_read_timeout(5);
+  FetchTarget target;
+  target.scheme = parsed.scheme;
+  target.authority = parsed.host;
+  target.path = parsed.path.substr(0, parsed.path.find('#'));
 
-  auto fetch_result = http_client.Get(parsed.path.c_str());
-  if (!fetch_result || fetch_result->status != 200) return std::nullopt;
-  return fetch_result->body;
+  bool is_bracketed = parsed.host.front() == '[';
+  size_t host_start = is_bracketed ? 1 : 0;
+  size_t host_end = parsed.host.find(is_bracketed ? ']' : ':', host_start);
+  if (is_bracketed && host_end == std::string::npos) return std::nullopt;
+  if (host_end == std::string::npos) host_end = parsed.host.size();
+  target.host = parsed.host.substr(host_start, host_end - host_start);
+
+  std::string after_host = parsed.host.substr(is_bracketed ? host_end + 1 : host_end);
+  bool has_valid_port = after_host.empty() || (after_host.size() > 1 && after_host.size() <= 6 && after_host[0] == ':' &&
+                                            std::all_of(after_host.begin() + 1, after_host.end(),
+                                                        [](unsigned char character) { return std::isdigit(character); }));
+  if (target.host.empty() || !has_valid_port) return std::nullopt;
+  return target;
+}
+
+std::string resolve_redirect_location(const FetchTarget &current, const std::string &location) {
+  if (has_prefix(location, "http://") || has_prefix(location, "https://")) return location;
+  if (has_prefix(location, "//")) return current.scheme + ":" + location;
+  if (has_prefix(location, "/")) return current.scheme + "://" + current.authority + location;
+  return "";
+}
+
+bool is_redirect_status(int status_code) {
+  return status_code == 301 || status_code == 302 || status_code == 303 || status_code == 307 || status_code == 308;
+}
+
+// Redirects are followed by hand so every hop is checked, and the client is pinned to the checked address
+// so a second DNS lookup cannot swap in a private one
+std::optional<std::string> fetch_url_body(const std::string &start_url) {
+  const int max_redirects = 3;
+  std::string current_url = start_url;
+
+  for (int redirect_count = 0; redirect_count <= max_redirects; redirect_count++) {
+    std::optional<FetchTarget> target = parse_fetch_target(current_url);
+    if (!target) return std::nullopt;
+
+    std::optional<std::string> public_address = resolve_public_address(target->host);
+    if (!public_address) return std::nullopt;
+
+    httplib::Client http_client(target->scheme + "://" + target->authority);
+    http_client.set_hostname_addr_map({{target->host, *public_address}});
+    http_client.set_follow_location(false);
+    http_client.set_connection_timeout(5);
+    http_client.set_read_timeout(5);
+
+    auto fetch_result = http_client.Get(target->path.c_str());
+    if (!fetch_result) return std::nullopt;
+    if (fetch_result->status == 200) return fetch_result->body;
+    if (!is_redirect_status(fetch_result->status)) return std::nullopt;
+
+    current_url = resolve_redirect_location(*target, fetch_result->get_header_value("Location"));
+  }
+  return std::nullopt;
 }
 
 bool visitor_has_reacted(sqlite3 *database_handle, const std::string &post_slug, const std::string &visitor_ip_hash) {
