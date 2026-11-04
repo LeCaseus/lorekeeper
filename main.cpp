@@ -267,13 +267,28 @@ bool visitorHasReacted(sqlite3 *databaseHandle, const std::string &postSlug, con
   return statement.stepRow();
 }
 
+int countApprovedLikesForPost(const std::string &postSlug) {
+  SqliteConnection database(webmentionDbFilePath);
+  if (!database.isOpen()) return 0;
+
+  std::string postUrl = siteBaseUrl + "/blog/" + postSlug + "/";
+  SqliteStatement statement(database.handle(),
+                            "SELECT COUNT(*) FROM webmention_log "
+                            "WHERE type = 'like' AND status = 'approved' AND target IN (?, ?)");
+  if (!statement.isPrepared()) return 0;
+
+  statement.bindText(1, postUrl);
+  statement.bindText(2, postUrl.substr(0, postUrl.size() - 1));
+  return statement.stepRow() ? statement.columnInt(0) : 0;
+}
+
 int countReactionsForPost(sqlite3 *databaseHandle, const std::string &postSlug) {
   SqliteStatement statement(databaseHandle, "SELECT COUNT(*) FROM reaction_log WHERE slug = ?");
   if (!statement.isPrepared()) return authorReactionCount;
 
   statement.bindText(1, postSlug);
   int visitorReactionCount = statement.stepRow() ? statement.columnInt(0) : 0;
-  return visitorReactionCount + authorReactionCount;
+  return visitorReactionCount + authorReactionCount + countApprovedLikesForPost(postSlug);
 }
 
 void addReaction(sqlite3 *databaseHandle, const std::string &postSlug, const std::string &visitorIpHash) {
