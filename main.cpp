@@ -15,117 +15,117 @@
 
 using json = nlohmann::json;
 
-std::string envValueOrDefault(const char *envVarName, const std::string &fallbackValue) {
-  const char *foundValue = std::getenv(envVarName);
-  return foundValue ? std::string(foundValue) : fallbackValue;
+std::string env_value_or_default(const char *env_var_name, const std::string &fallback_value) {
+  const char *found_value = std::getenv(env_var_name);
+  return found_value ? std::string(found_value) : fallback_value;
 }
 
-const std::string reactionsDbFilePath = envValueOrDefault("LOREKEEPER_REACTIONS_DB", "/data/reactions.db");
+const std::string reactions_db_file_path = env_value_or_default("LOREKEEPER_REACTIONS_DB", "/data/reactions.db");
 // The env var and filename keep the old "guestbook" name so the existing deployment and volume mount keep working
-const std::string messagesDbFilePath = envValueOrDefault("LOREKEEPER_GUESTBOOK_DB", "/data/guestbook.db");
-const std::string webmentionDbFilePath = envValueOrDefault("LOREKEEPER_WEBMENTION_DB", "/data/webmention.db");
-const std::string siteBaseUrl = envValueOrDefault("LOREKEEPER_SITE_BASE_URL", "https://cheztervargas.com");
-const int serverPortNumber = std::stoi(envValueOrDefault("LOREKEEPER_PORT", "3050"));
+const std::string messages_db_file_path = env_value_or_default("LOREKEEPER_GUESTBOOK_DB", "/data/guestbook.db");
+const std::string webmention_db_file_path = env_value_or_default("LOREKEEPER_WEBMENTION_DB", "/data/webmention.db");
+const std::string site_base_url = env_value_or_default("LOREKEEPER_SITE_BASE_URL", "https://cheztervargas.com");
+const int server_port_number = std::stoi(env_value_or_default("LOREKEEPER_PORT", "3050"));
 
-const std::string guestbookPage = "guestbook";
-const std::string blogPagePrefix = "blog/";
-const std::string notesPagePrefix = "notes/";
-const size_t maxPageLength = 120;
-const size_t maxMessageLength = 1000;
-const int maxMessagesPerHour = 5;
-const int maxWebmentionsPerHour = 10;
-const int authorReactionCount = 1;
+const std::string guestbook_page = "guestbook";
+const std::string blog_page_prefix = "blog/";
+const std::string notes_page_prefix = "notes/";
+const size_t max_page_length = 120;
+const size_t max_message_length = 1000;
+const int max_messages_per_hour = 5;
+const int max_webmentions_per_hour = 10;
+const int author_reaction_count = 1;
 
-std::string trimWhitespace(const std::string &inputText) {
-  size_t firstNonSpace = inputText.find_first_not_of(" \t\r\n");
-  if (firstNonSpace == std::string::npos) return "";
-  size_t lastNonSpace = inputText.find_last_not_of(" \t\r\n");
-  return inputText.substr(firstNonSpace, lastNonSpace - firstNonSpace + 1);
+std::string trim_whitespace(const std::string &input_text) {
+  size_t first_non_space = input_text.find_first_not_of(" \t\r\n");
+  if (first_non_space == std::string::npos) return "";
+  size_t last_non_space = input_text.find_last_not_of(" \t\r\n");
+  return input_text.substr(first_non_space, last_non_space - first_non_space + 1);
 }
 
-std::string hashIpAddress(const std::string &ipAddress) {
-  unsigned char digestBytes[EVP_MAX_MD_SIZE];
-  unsigned int digestLength = 0;
+std::string hash_ip_address(const std::string &ip_address) {
+  unsigned char digest_bytes[EVP_MAX_MD_SIZE];
+  unsigned int digest_length = 0;
 
-  EVP_MD_CTX *digestContext = EVP_MD_CTX_new();
-  EVP_DigestInit_ex(digestContext, EVP_sha256(), nullptr);
-  EVP_DigestUpdate(digestContext, ipAddress.c_str(), ipAddress.size());
-  EVP_DigestFinal_ex(digestContext, digestBytes, &digestLength);
-  EVP_MD_CTX_free(digestContext);
+  EVP_MD_CTX *digest_context = EVP_MD_CTX_new();
+  EVP_DigestInit_ex(digest_context, EVP_sha256(), nullptr);
+  EVP_DigestUpdate(digest_context, ip_address.c_str(), ip_address.size());
+  EVP_DigestFinal_ex(digest_context, digest_bytes, &digest_length);
+  EVP_MD_CTX_free(digest_context);
 
-  std::stringstream hexDigest;
-  for (unsigned int i = 0; i < digestLength; i++) {
-    hexDigest << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(digestBytes[i]);
+  std::stringstream hex_digest;
+  for (unsigned int i = 0; i < digest_length; i++) {
+    hex_digest << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(digest_bytes[i]);
   }
-  return hexDigest.str();
+  return hex_digest.str();
 }
 
-std::string getVisitorIpAddress(const httplib::Request &request) {
-  std::string realIpHeaderValue = request.get_header_value("X-Real-IP");
-  if (!realIpHeaderValue.empty()) return realIpHeaderValue;
+std::string get_visitor_ip_address(const httplib::Request &request) {
+  std::string real_ip_header_value = request.get_header_value("X-Real-IP");
+  if (!real_ip_header_value.empty()) return real_ip_header_value;
   return request.remote_addr;
 }
 
-bool hasPrefix(const std::string &text, const std::string &prefix) {
+bool has_prefix(const std::string &text, const std::string &prefix) {
   return text.compare(0, prefix.size(), prefix) == 0;
 }
 
-bool isValidSlug(const std::string &candidateSlug) {
-  return !candidateSlug.empty() &&
-         std::all_of(candidateSlug.begin(), candidateSlug.end(), [](unsigned char character) {
+bool is_valid_slug(const std::string &candidate_slug) {
+  return !candidate_slug.empty() &&
+         std::all_of(candidate_slug.begin(), candidate_slug.end(), [](unsigned char character) {
            return std::isalnum(character) || character == '-';
          });
 }
 
-bool isValidId(const std::string &candidateIdText) {
-  const size_t maxIdDigits = 18;
-  return !candidateIdText.empty() && candidateIdText.size() <= maxIdDigits &&
-         std::all_of(candidateIdText.begin(), candidateIdText.end(), [](unsigned char character) {
+bool is_valid_id(const std::string &candidate_id_text) {
+  const size_t max_id_digits = 18;
+  return !candidate_id_text.empty() && candidate_id_text.size() <= max_id_digits &&
+         std::all_of(candidate_id_text.begin(), candidate_id_text.end(), [](unsigned char character) {
            return std::isdigit(character);
          });
 }
 
-bool isValidPage(const std::string &candidatePage) {
-  if (candidatePage.size() > maxPageLength) return false;
-  if (candidatePage == guestbookPage) return true;
-  if (hasPrefix(candidatePage, blogPagePrefix)) return isValidSlug(candidatePage.substr(blogPagePrefix.size()));
-  if (hasPrefix(candidatePage, notesPagePrefix)) return isValidId(candidatePage.substr(notesPagePrefix.size()));
+bool is_valid_page(const std::string &candidate_page) {
+  if (candidate_page.size() > max_page_length) return false;
+  if (candidate_page == guestbook_page) return true;
+  if (has_prefix(candidate_page, blog_page_prefix)) return is_valid_slug(candidate_page.substr(blog_page_prefix.size()));
+  if (has_prefix(candidate_page, notes_page_prefix)) return is_valid_id(candidate_page.substr(notes_page_prefix.size()));
   return false;
 }
 
-bool isUrlOnThisSite(const std::string &url) {
-  return url == siteBaseUrl || hasPrefix(url, siteBaseUrl + "/");
+bool is_url_on_this_site(const std::string &url) {
+  return url == site_base_url || has_prefix(url, site_base_url + "/");
 }
 
-std::string getStringField(const json &jsonObject, const std::string &fieldName,
-                           const std::string &fallbackValue = "") {
-  auto foundField = jsonObject.find(fieldName);
-  if (foundField == jsonObject.end() || !foundField->is_string()) return fallbackValue;
-  return foundField->get<std::string>();
+std::string get_string_field(const json &json_object, const std::string &field_name,
+                           const std::string &fallback_value = "") {
+  auto found_field = json_object.find(field_name);
+  if (found_field == json_object.end() || !found_field->is_string()) return fallback_value;
+  return found_field->get<std::string>();
 }
 
 // replace keeps invalid UTF-8 from scraped pages from throwing when a list is serialized
-void sendJson(httplib::Response &response, int statusCode, const json &body) {
-  response.status = statusCode;
+void send_json(httplib::Response &response, int status_code, const json &body) {
+  response.status = status_code;
   response.set_content(body.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
 }
 
-void sendMessageError(httplib::Response &response, int statusCode, const std::string &errorText) {
-  sendJson(response, statusCode, json{{"message", errorText}});
+void send_message_error(httplib::Response &response, int status_code, const std::string &error_text) {
+  send_json(response, status_code, json{{"message", error_text}});
 }
 
-std::optional<std::string> getSlugParamOrSendNotFound(const httplib::Request &request, httplib::Response &response) {
-  std::string postSlug = request.path_params.at("slug");
-  if (isValidSlug(postSlug)) return postSlug;
+std::optional<std::string> get_slug_param_or_send_not_found(const httplib::Request &request, httplib::Response &response) {
+  std::string post_slug = request.path_params.at("slug");
+  if (is_valid_slug(post_slug)) return post_slug;
 
   response.status = 404;
   response.set_content("not found", "text/plain");
   return std::nullopt;
 }
 
-std::optional<sqlite3_int64> getIdParamOrSendNotFound(const httplib::Request &request, httplib::Response &response) {
-  std::string idText = request.path_params.at("id");
-  if (isValidId(idText)) return std::stoll(idText);
+std::optional<sqlite3_int64> get_id_param_or_send_not_found(const httplib::Request &request, httplib::Response &response) {
+  std::string id_text = request.path_params.at("id");
+  if (is_valid_id(id_text)) return std::stoll(id_text);
 
   response.status = 404;
   return std::nullopt;
@@ -133,29 +133,29 @@ std::optional<sqlite3_int64> getIdParamOrSendNotFound(const httplib::Request &re
 
 class SqliteConnection {
 public:
-  explicit SqliteConnection(const std::string &databaseFilePath) {
-    openedSuccessfully = sqlite3_open(databaseFilePath.c_str(), &databaseHandle) == SQLITE_OK;
+  explicit SqliteConnection(const std::string &database_file_path) {
+    opened_successfully = sqlite3_open(database_file_path.c_str(), &database_handle) == SQLITE_OK;
   }
 
   ~SqliteConnection() {
-    if (databaseHandle) sqlite3_close(databaseHandle);
+    if (database_handle) sqlite3_close(database_handle);
   }
 
   SqliteConnection(const SqliteConnection &) = delete;
   SqliteConnection &operator=(const SqliteConnection &) = delete;
 
-  bool isOpen() const { return openedSuccessfully; }
-  sqlite3 *handle() const { return databaseHandle; }
+  bool is_open() const { return opened_successfully; }
+  sqlite3 *handle() const { return database_handle; }
 
 private:
-  sqlite3 *databaseHandle = nullptr;
-  bool openedSuccessfully = false;
+  sqlite3 *database_handle = nullptr;
+  bool opened_successfully = false;
 };
 
 class SqliteStatement {
 public:
-  SqliteStatement(sqlite3 *openDatabaseHandle, const std::string &sqlQuery) : databaseHandle(openDatabaseHandle) {
-    sqlite3_prepare_v2(databaseHandle, sqlQuery.c_str(), -1, &statement, nullptr);
+  SqliteStatement(sqlite3 *open_database_handle, const std::string &sql_query) : database_handle(open_database_handle) {
+    sqlite3_prepare_v2(database_handle, sql_query.c_str(), -1, &statement, nullptr);
   }
 
   ~SqliteStatement() { sqlite3_finalize(statement); }
@@ -163,61 +163,61 @@ public:
   SqliteStatement(const SqliteStatement &) = delete;
   SqliteStatement &operator=(const SqliteStatement &) = delete;
 
-  bool isPrepared() const { return statement != nullptr; }
+  bool is_prepared() const { return statement != nullptr; }
 
-  void bindText(int bindIndex, const std::string &value) {
-    sqlite3_bind_text(statement, bindIndex, value.c_str(), -1, SQLITE_TRANSIENT);
+  void bind_text(int bind_index, const std::string &value) {
+    sqlite3_bind_text(statement, bind_index, value.c_str(), -1, SQLITE_TRANSIENT);
   }
 
-  void bindOptionalText(int bindIndex, const std::string &value) {
+  void bind_optional_text(int bind_index, const std::string &value) {
     if (value.empty()) {
-      sqlite3_bind_null(statement, bindIndex);
+      sqlite3_bind_null(statement, bind_index);
       return;
     }
-    bindText(bindIndex, value);
+    bind_text(bind_index, value);
   }
 
-  void bindInt64(int bindIndex, sqlite3_int64 value) { sqlite3_bind_int64(statement, bindIndex, value); }
+  void bind_int64(int bind_index, sqlite3_int64 value) { sqlite3_bind_int64(statement, bind_index, value); }
 
-  bool stepRow() { return sqlite3_step(statement) == SQLITE_ROW; }
+  bool step_row() { return sqlite3_step(statement) == SQLITE_ROW; }
 
   void execute() { sqlite3_step(statement); }
 
-  bool executeAndCheckAnyRowChanged() {
+  bool execute_and_check_any_row_changed() {
     sqlite3_step(statement);
-    return sqlite3_changes(databaseHandle) > 0;
+    return sqlite3_changes(database_handle) > 0;
   }
 
-  int columnInt(int columnIndex) const { return sqlite3_column_int(statement, columnIndex); }
+  int column_int(int column_index) const { return sqlite3_column_int(statement, column_index); }
 
-  sqlite3_int64 columnInt64(int columnIndex) const { return sqlite3_column_int64(statement, columnIndex); }
+  sqlite3_int64 column_int64(int column_index) const { return sqlite3_column_int64(statement, column_index); }
 
-  json columnTextOrNull(int columnIndex) const {
-    const unsigned char *rawText = sqlite3_column_text(statement, columnIndex);
-    if (!rawText) return nullptr;
-    return std::string(reinterpret_cast<const char *>(rawText));
+  json column_text_or_null(int column_index) const {
+    const unsigned char *raw_text = sqlite3_column_text(statement, column_index);
+    if (!raw_text) return nullptr;
+    return std::string(reinterpret_cast<const char *>(raw_text));
   }
 
 private:
-  sqlite3 *databaseHandle;
+  sqlite3 *database_handle;
   sqlite3_stmt *statement = nullptr;
 };
 
-bool openDatabaseOrSendError(const SqliteConnection &database, httplib::Response &response) {
-  if (database.isOpen()) return true;
-  sendJson(response, 500, json{{"error", "db_open_failed"}});
+bool open_database_or_send_error(const SqliteConnection &database, httplib::Response &response) {
+  if (database.is_open()) return true;
+  send_json(response, 500, json{{"error", "db_open_failed"}});
   return false;
 }
 
-bool tooManyRecentSubmissions(sqlite3 *databaseHandle, const std::string &tableName,
-                              const std::string &visitorIpHash, int maxPerHour) {
-  SqliteStatement statement(databaseHandle,
-                            "SELECT COUNT(*) FROM " + tableName +
+bool too_many_recent_submissions(sqlite3 *database_handle, const std::string &table_name,
+                              const std::string &visitor_ip_hash, int max_per_hour) {
+  SqliteStatement statement(database_handle,
+                            "SELECT COUNT(*) FROM " + table_name +
                               " WHERE ip_hash = ? AND created_at > datetime('now', '-1 hour')");
-  if (!statement.isPrepared()) return false;
+  if (!statement.is_prepared()) return false;
 
-  statement.bindText(1, visitorIpHash);
-  return statement.stepRow() && statement.columnInt(0) >= maxPerHour;
+  statement.bind_text(1, visitor_ip_hash);
+  return statement.step_row() && statement.column_int(0) >= max_per_hour;
 }
 
 // WARN: Not a general URL parser, will upgrade later.
@@ -225,338 +225,338 @@ struct ParsedUrl {
   std::string scheme;
   std::string host;
   std::string path;
-  bool parsedOk = false;
+  bool parsed_ok = false;
 };
 
-ParsedUrl parseUrl(const std::string &fullUrl) {
+ParsedUrl parse_url(const std::string &full_url) {
   ParsedUrl result;
-  size_t schemeEnd = fullUrl.find("://");
-  if (schemeEnd == std::string::npos) return result;
+  size_t scheme_end = full_url.find("://");
+  if (scheme_end == std::string::npos) return result;
 
-  size_t hostStart = schemeEnd + 3;
-  size_t pathStart = fullUrl.find('/', hostStart);
-  bool hasPath = pathStart != std::string::npos;
+  size_t host_start = scheme_end + 3;
+  size_t path_start = full_url.find('/', host_start);
+  bool has_path = path_start != std::string::npos;
 
-  result.scheme = fullUrl.substr(0, schemeEnd);
-  result.host = hasPath ? fullUrl.substr(hostStart, pathStart - hostStart) : fullUrl.substr(hostStart);
-  result.path = hasPath ? fullUrl.substr(pathStart) : "/";
-  result.parsedOk = !result.host.empty();
+  result.scheme = full_url.substr(0, scheme_end);
+  result.host = has_path ? full_url.substr(host_start, path_start - host_start) : full_url.substr(host_start);
+  result.path = has_path ? full_url.substr(path_start) : "/";
+  result.parsed_ok = !result.host.empty();
   return result;
 }
 
-std::optional<std::string> fetchUrlBody(const std::string &targetUrl) {
-  ParsedUrl parsed = parseUrl(targetUrl);
-  if (!parsed.parsedOk) return std::nullopt;
+std::optional<std::string> fetch_url_body(const std::string &target_url) {
+  ParsedUrl parsed = parse_url(target_url);
+  if (!parsed.parsed_ok) return std::nullopt;
 
-  httplib::Client httpClient(parsed.scheme + "://" + parsed.host);
-  httpClient.set_follow_location(true);
-  httpClient.set_connection_timeout(5);
-  httpClient.set_read_timeout(5);
+  httplib::Client http_client(parsed.scheme + "://" + parsed.host);
+  http_client.set_follow_location(true);
+  http_client.set_connection_timeout(5);
+  http_client.set_read_timeout(5);
 
-  auto fetchResult = httpClient.Get(parsed.path.c_str());
-  if (!fetchResult || fetchResult->status != 200) return std::nullopt;
-  return fetchResult->body;
+  auto fetch_result = http_client.Get(parsed.path.c_str());
+  if (!fetch_result || fetch_result->status != 200) return std::nullopt;
+  return fetch_result->body;
 }
 
-bool visitorHasReacted(sqlite3 *databaseHandle, const std::string &postSlug, const std::string &visitorIpHash) {
-  SqliteStatement statement(databaseHandle, "SELECT 1 FROM reaction_log WHERE slug = ? AND ip_hash = ?");
-  if (!statement.isPrepared()) return false;
+bool visitor_has_reacted(sqlite3 *database_handle, const std::string &post_slug, const std::string &visitor_ip_hash) {
+  SqliteStatement statement(database_handle, "SELECT 1 FROM reaction_log WHERE slug = ? AND ip_hash = ?");
+  if (!statement.is_prepared()) return false;
 
-  statement.bindText(1, postSlug);
-  statement.bindText(2, visitorIpHash);
-  return statement.stepRow();
+  statement.bind_text(1, post_slug);
+  statement.bind_text(2, visitor_ip_hash);
+  return statement.step_row();
 }
 
-int countApprovedLikesForPost(const std::string &postSlug) {
-  SqliteConnection database(webmentionDbFilePath);
-  if (!database.isOpen()) return 0;
+int count_approved_likes_for_post(const std::string &post_slug) {
+  SqliteConnection database(webmention_db_file_path);
+  if (!database.is_open()) return 0;
 
-  std::string postUrl = siteBaseUrl + "/blog/" + postSlug + "/";
+  std::string post_url = site_base_url + "/blog/" + post_slug + "/";
   SqliteStatement statement(database.handle(),
                             "SELECT COUNT(*) FROM webmention_log "
                             "WHERE type = 'like' AND status = 'approved' AND target IN (?, ?)");
-  if (!statement.isPrepared()) return 0;
+  if (!statement.is_prepared()) return 0;
 
-  statement.bindText(1, postUrl);
-  statement.bindText(2, postUrl.substr(0, postUrl.size() - 1));
-  return statement.stepRow() ? statement.columnInt(0) : 0;
+  statement.bind_text(1, post_url);
+  statement.bind_text(2, post_url.substr(0, post_url.size() - 1));
+  return statement.step_row() ? statement.column_int(0) : 0;
 }
 
-int countReactionsForPost(sqlite3 *databaseHandle, const std::string &postSlug) {
-  SqliteStatement statement(databaseHandle, "SELECT COUNT(*) FROM reaction_log WHERE slug = ?");
-  if (!statement.isPrepared()) return authorReactionCount;
+int count_reactions_for_post(sqlite3 *database_handle, const std::string &post_slug) {
+  SqliteStatement statement(database_handle, "SELECT COUNT(*) FROM reaction_log WHERE slug = ?");
+  if (!statement.is_prepared()) return author_reaction_count;
 
-  statement.bindText(1, postSlug);
-  int visitorReactionCount = statement.stepRow() ? statement.columnInt(0) : 0;
-  return visitorReactionCount + authorReactionCount + countApprovedLikesForPost(postSlug);
+  statement.bind_text(1, post_slug);
+  int visitor_reaction_count = statement.step_row() ? statement.column_int(0) : 0;
+  return visitor_reaction_count + author_reaction_count + count_approved_likes_for_post(post_slug);
 }
 
-void addReaction(sqlite3 *databaseHandle, const std::string &postSlug, const std::string &visitorIpHash) {
-  SqliteStatement statement(databaseHandle, "INSERT INTO reaction_log(slug, ip_hash, reacted_at) VALUES (?, ?, ?)");
-  if (!statement.isPrepared()) return;
+void add_reaction(sqlite3 *database_handle, const std::string &post_slug, const std::string &visitor_ip_hash) {
+  SqliteStatement statement(database_handle, "INSERT INTO reaction_log(slug, ip_hash, reacted_at) VALUES (?, ?, ?)");
+  if (!statement.is_prepared()) return;
 
-  statement.bindText(1, postSlug);
-  statement.bindText(2, visitorIpHash);
-  statement.bindInt64(3, static_cast<sqlite3_int64>(std::time(nullptr)));
+  statement.bind_text(1, post_slug);
+  statement.bind_text(2, visitor_ip_hash);
+  statement.bind_int64(3, static_cast<sqlite3_int64>(std::time(nullptr)));
   statement.execute();
 }
 
-void removeReaction(sqlite3 *databaseHandle, const std::string &postSlug, const std::string &visitorIpHash) {
-  SqliteStatement statement(databaseHandle, "DELETE FROM reaction_log WHERE slug = ? AND ip_hash = ?");
-  if (!statement.isPrepared()) return;
+void remove_reaction(sqlite3 *database_handle, const std::string &post_slug, const std::string &visitor_ip_hash) {
+  SqliteStatement statement(database_handle, "DELETE FROM reaction_log WHERE slug = ? AND ip_hash = ?");
+  if (!statement.is_prepared()) return;
 
-  statement.bindText(1, postSlug);
-  statement.bindText(2, visitorIpHash);
+  statement.bind_text(1, post_slug);
+  statement.bind_text(2, visitor_ip_hash);
   statement.execute();
 }
 
-void sendReactionStateResponse(httplib::Response &response, const std::string &postSlug,
-                               int reactionCount, bool visitorHasReactedNow) {
-  sendJson(response, 200, json{{"slug", postSlug}, {"count", reactionCount}, {"reacted", visitorHasReactedNow}});
+void send_reaction_state_response(httplib::Response &response, const std::string &post_slug,
+                               int reaction_count, bool visitor_has_reacted_now) {
+  send_json(response, 200, json{{"slug", post_slug}, {"count", reaction_count}, {"reacted", visitor_has_reacted_now}});
 }
 
-void handleGetReactionState(const httplib::Request &request, httplib::Response &response) {
-  std::optional<std::string> postSlug = getSlugParamOrSendNotFound(request, response);
-  if (!postSlug) return;
+void handle_get_reaction_state(const httplib::Request &request, httplib::Response &response) {
+  std::optional<std::string> post_slug = get_slug_param_or_send_not_found(request, response);
+  if (!post_slug) return;
 
-  std::string visitorIpHash = hashIpAddress(getVisitorIpAddress(request));
+  std::string visitor_ip_hash = hash_ip_address(get_visitor_ip_address(request));
 
-  SqliteConnection database(reactionsDbFilePath);
-  if (!openDatabaseOrSendError(database, response)) return;
+  SqliteConnection database(reactions_db_file_path);
+  if (!open_database_or_send_error(database, response)) return;
 
-  bool visitorHasReactedNow = visitorHasReacted(database.handle(), *postSlug, visitorIpHash);
-  int reactionCount = countReactionsForPost(database.handle(), *postSlug);
-  sendReactionStateResponse(response, *postSlug, reactionCount, visitorHasReactedNow);
+  bool visitor_has_reacted_now = visitor_has_reacted(database.handle(), *post_slug, visitor_ip_hash);
+  int reaction_count = count_reactions_for_post(database.handle(), *post_slug);
+  send_reaction_state_response(response, *post_slug, reaction_count, visitor_has_reacted_now);
 }
 
-void handleToggleReaction(const httplib::Request &request, httplib::Response &response) {
-  std::optional<std::string> postSlug = getSlugParamOrSendNotFound(request, response);
-  if (!postSlug) return;
+void handle_toggle_reaction(const httplib::Request &request, httplib::Response &response) {
+  std::optional<std::string> post_slug = get_slug_param_or_send_not_found(request, response);
+  if (!post_slug) return;
 
-  std::string visitorIpHash = hashIpAddress(getVisitorIpAddress(request));
+  std::string visitor_ip_hash = hash_ip_address(get_visitor_ip_address(request));
 
-  SqliteConnection database(reactionsDbFilePath);
-  if (!openDatabaseOrSendError(database, response)) return;
+  SqliteConnection database(reactions_db_file_path);
+  if (!open_database_or_send_error(database, response)) return;
 
   sqlite3_exec(database.handle(), "BEGIN TRANSACTION;", nullptr, nullptr, nullptr);
 
-  bool visitorHasReactedNow = !visitorHasReacted(database.handle(), *postSlug, visitorIpHash);
-  if (visitorHasReactedNow) {
-    addReaction(database.handle(), *postSlug, visitorIpHash);
+  bool visitor_has_reacted_now = !visitor_has_reacted(database.handle(), *post_slug, visitor_ip_hash);
+  if (visitor_has_reacted_now) {
+    add_reaction(database.handle(), *post_slug, visitor_ip_hash);
   } else {
-    removeReaction(database.handle(), *postSlug, visitorIpHash);
+    remove_reaction(database.handle(), *post_slug, visitor_ip_hash);
   }
 
   sqlite3_exec(database.handle(), "COMMIT;", nullptr, nullptr, nullptr);
 
-  int reactionCount = countReactionsForPost(database.handle(), *postSlug);
-  sendReactionStateResponse(response, *postSlug, reactionCount, visitorHasReactedNow);
+  int reaction_count = count_reactions_for_post(database.handle(), *post_slug);
+  send_reaction_state_response(response, *post_slug, reaction_count, visitor_has_reacted_now);
 }
 
-void initReactionsDb() {
-  SqliteConnection database(reactionsDbFilePath);
-  if (!database.isOpen()) return;
+void init_reactions_db() {
+  SqliteConnection database(reactions_db_file_path);
+  if (!database.is_open()) return;
 
-  const char *createTableSql =
+  const char *create_table_sql =
     "CREATE TABLE IF NOT EXISTS reaction_log ("
     "  slug       TEXT NOT NULL,"
     "  ip_hash    TEXT NOT NULL,"
     "  reacted_at INTEGER NOT NULL,"
     "  PRIMARY KEY (slug, ip_hash)"
     ");";
-  sqlite3_exec(database.handle(), createTableSql, nullptr, nullptr, nullptr);
+  sqlite3_exec(database.handle(), create_table_sql, nullptr, nullptr, nullptr);
 }
 
-void registerReactionRoutes(httplib::Server &server) {
-  server.Get("/api/reactions/:slug", handleGetReactionState);
-  server.Post("/api/reactions/:slug", handleToggleReaction);
+void register_reaction_routes(httplib::Server &server) {
+  server.Get("/api/reactions/:slug", handle_get_reaction_state);
+  server.Post("/api/reactions/:slug", handle_toggle_reaction);
 }
 
-std::string readReplyText(const std::string &requestBody) {
-  json parsedBody = json::parse(requestBody, nullptr, false);
-  if (!parsedBody.is_object()) return "";
-  return trimWhitespace(getStringField(parsedBody, "reply_message"));
+std::string read_reply_text(const std::string &request_body) {
+  json parsed_body = json::parse(request_body, nullptr, false);
+  if (!parsed_body.is_object()) return "";
+  return trim_whitespace(get_string_field(parsed_body, "reply_message"));
 }
 
-sqlite3_int64 insertMessage(sqlite3 *databaseHandle, const json &submittedMessage,
-                            const std::string &page, const std::string &visitorIpHash) {
-  SqliteStatement statement(databaseHandle,
+sqlite3_int64 insert_message(sqlite3 *database_handle, const json &submitted_message,
+                            const std::string &page, const std::string &visitor_ip_hash) {
+  SqliteStatement statement(database_handle,
                             "INSERT INTO messages (name, website, email, message, ip_hash, page) "
                             "VALUES (?, ?, ?, ?, ?, ?)");
-  if (!statement.isPrepared()) return 0;
+  if (!statement.is_prepared()) return 0;
 
-  statement.bindOptionalText(1, trimWhitespace(getStringField(submittedMessage, "name")));
-  statement.bindOptionalText(2, trimWhitespace(getStringField(submittedMessage, "website")));
-  statement.bindOptionalText(3, trimWhitespace(getStringField(submittedMessage, "email")));
-  statement.bindText(4, getStringField(submittedMessage, "message"));
-  statement.bindText(5, visitorIpHash);
-  statement.bindText(6, page);
+  statement.bind_optional_text(1, trim_whitespace(get_string_field(submitted_message, "name")));
+  statement.bind_optional_text(2, trim_whitespace(get_string_field(submitted_message, "website")));
+  statement.bind_optional_text(3, trim_whitespace(get_string_field(submitted_message, "email")));
+  statement.bind_text(4, get_string_field(submitted_message, "message"));
+  statement.bind_text(5, visitor_ip_hash);
+  statement.bind_text(6, page);
   statement.execute();
-  return sqlite3_last_insert_rowid(databaseHandle);
+  return sqlite3_last_insert_rowid(database_handle);
 }
 
-json listMessagesJson(sqlite3 *databaseHandle, const std::string &statusFilter,
-                      bool includePrivateFields, const std::string &pageFilter) {
-  json messagesJson = json::array();
-  bool hasPageFilter = !pageFilter.empty();
+json list_messages_json(sqlite3 *database_handle, const std::string &status_filter,
+                      bool include_private_fields, const std::string &page_filter) {
+  json messages_json = json::array();
+  bool has_page_filter = !page_filter.empty();
 
-  std::string sqlQuery =
+  std::string sql_query =
     "SELECT id, name, website, email, message, reply_message, ip_hash, created_at, page "
     "FROM messages WHERE status = ?";
-  if (hasPageFilter) sqlQuery += " AND page = ?";
-  sqlQuery += " ORDER BY created_at DESC";
+  if (has_page_filter) sql_query += " AND page = ?";
+  sql_query += " ORDER BY created_at DESC";
 
-  SqliteStatement statement(databaseHandle, sqlQuery);
-  if (!statement.isPrepared()) return messagesJson;
+  SqliteStatement statement(database_handle, sql_query);
+  if (!statement.is_prepared()) return messages_json;
 
-  statement.bindText(1, statusFilter);
-  if (hasPageFilter) statement.bindText(2, pageFilter);
+  statement.bind_text(1, status_filter);
+  if (has_page_filter) statement.bind_text(2, page_filter);
 
-  while (statement.stepRow()) {
+  while (statement.step_row()) {
     json message;
-    message["id"] = statement.columnInt64(0);
-    message["name"] = statement.columnTextOrNull(1);
-    message["website"] = statement.columnTextOrNull(2);
-    message["message"] = statement.columnTextOrNull(4);
-    message["reply_message"] = statement.columnTextOrNull(5);
-    message["created_at"] = statement.columnTextOrNull(7);
-    message["page"] = statement.columnTextOrNull(8);
-    if (includePrivateFields) {
-      message["email"] = statement.columnTextOrNull(3);
-      message["ip_hash"] = statement.columnTextOrNull(6);
+    message["id"] = statement.column_int64(0);
+    message["name"] = statement.column_text_or_null(1);
+    message["website"] = statement.column_text_or_null(2);
+    message["message"] = statement.column_text_or_null(4);
+    message["reply_message"] = statement.column_text_or_null(5);
+    message["created_at"] = statement.column_text_or_null(7);
+    message["page"] = statement.column_text_or_null(8);
+    if (include_private_fields) {
+      message["email"] = statement.column_text_or_null(3);
+      message["ip_hash"] = statement.column_text_or_null(6);
     }
-    messagesJson.push_back(message);
+    messages_json.push_back(message);
   }
-  return messagesJson;
+  return messages_json;
 }
 
-bool approveMessage(sqlite3 *databaseHandle, sqlite3_int64 messageId, const std::string &replyText) {
-  bool hasReply = !replyText.empty();
+bool approve_message(sqlite3 *database_handle, sqlite3_int64 message_id, const std::string &reply_text) {
+  bool has_reply = !reply_text.empty();
   SqliteStatement statement(
-    databaseHandle,
-    hasReply
+    database_handle,
+    has_reply
       ? "UPDATE messages SET status = 'approved', reply_message = ?, replied_at = datetime('now') WHERE id = ?"
       : "UPDATE messages SET status = 'approved' WHERE id = ?");
-  if (!statement.isPrepared()) return false;
+  if (!statement.is_prepared()) return false;
 
-  if (hasReply) statement.bindText(1, replyText);
-  statement.bindInt64(hasReply ? 2 : 1, messageId);
-  return statement.executeAndCheckAnyRowChanged();
+  if (has_reply) statement.bind_text(1, reply_text);
+  statement.bind_int64(has_reply ? 2 : 1, message_id);
+  return statement.execute_and_check_any_row_changed();
 }
 
-bool rejectMessage(sqlite3 *databaseHandle, sqlite3_int64 messageId) {
-  SqliteStatement statement(databaseHandle, "DELETE FROM messages WHERE id = ?");
-  if (!statement.isPrepared()) return false;
+bool reject_message(sqlite3 *database_handle, sqlite3_int64 message_id) {
+  SqliteStatement statement(database_handle, "DELETE FROM messages WHERE id = ?");
+  if (!statement.is_prepared()) return false;
 
-  statement.bindInt64(1, messageId);
-  return statement.executeAndCheckAnyRowChanged();
+  statement.bind_int64(1, message_id);
+  return statement.execute_and_check_any_row_changed();
 }
 
-bool replyToMessage(sqlite3 *databaseHandle, sqlite3_int64 messageId, const std::string &replyText) {
-  SqliteStatement statement(databaseHandle,
+bool reply_to_message(sqlite3 *database_handle, sqlite3_int64 message_id, const std::string &reply_text) {
+  SqliteStatement statement(database_handle,
                             "UPDATE messages SET reply_message = ?, replied_at = datetime('now') "
                             "WHERE id = ? AND status = 'approved'");
-  if (!statement.isPrepared()) return false;
+  if (!statement.is_prepared()) return false;
 
-  statement.bindText(1, replyText);
-  statement.bindInt64(2, messageId);
-  return statement.executeAndCheckAnyRowChanged();
+  statement.bind_text(1, reply_text);
+  statement.bind_int64(2, message_id);
+  return statement.execute_and_check_any_row_changed();
 }
 
-void handlePostMessage(const httplib::Request &request, httplib::Response &response) {
-  json submittedMessage = json::parse(request.body, nullptr, false);
-  if (!submittedMessage.is_object()) {
-    sendMessageError(response, 400, "invalid request body");
+void handle_post_message(const httplib::Request &request, httplib::Response &response) {
+  json submitted_message = json::parse(request.body, nullptr, false);
+  if (!submitted_message.is_object()) {
+    send_message_error(response, 400, "invalid request body");
     return;
   }
 
-  std::string messageText = trimWhitespace(getStringField(submittedMessage, "message"));
-  if (messageText.empty()) {
-    sendMessageError(response, 400, "message can't be empty.");
+  std::string message_text = trim_whitespace(get_string_field(submitted_message, "message"));
+  if (message_text.empty()) {
+    send_message_error(response, 400, "message can't be empty.");
     return;
   }
-  if (messageText.size() > maxMessageLength) {
-    sendMessageError(response, 400, "message is too long.");
+  if (message_text.size() > max_message_length) {
+    send_message_error(response, 400, "message is too long.");
     return;
   }
-  submittedMessage["message"] = messageText;
+  submitted_message["message"] = message_text;
 
-  std::string page = getStringField(submittedMessage, "page", guestbookPage);
-  if (!isValidPage(page)) {
-    sendMessageError(response, 400, "invalid page.");
+  std::string page = get_string_field(submitted_message, "page", guestbook_page);
+  if (!is_valid_page(page)) {
+    send_message_error(response, 400, "invalid page.");
     return;
   }
 
-  std::string visitorIpHash = hashIpAddress(getVisitorIpAddress(request));
+  std::string visitor_ip_hash = hash_ip_address(get_visitor_ip_address(request));
 
-  SqliteConnection database(messagesDbFilePath);
-  if (!openDatabaseOrSendError(database, response)) return;
+  SqliteConnection database(messages_db_file_path);
+  if (!open_database_or_send_error(database, response)) return;
 
-  if (tooManyRecentSubmissions(database.handle(), "messages", visitorIpHash, maxMessagesPerHour)) {
+  if (too_many_recent_submissions(database.handle(), "messages", visitor_ip_hash, max_messages_per_hour)) {
     response.status = 429;
     return;
   }
 
-  sqlite3_int64 newMessageId = insertMessage(database.handle(), submittedMessage, page, visitorIpHash);
-  sendJson(response, 201, json{{"id", newMessageId}});
+  sqlite3_int64 new_message_id = insert_message(database.handle(), submitted_message, page, visitor_ip_hash);
+  send_json(response, 201, json{{"id", new_message_id}});
 }
 
-void handleGetMessages(const httplib::Request &request, httplib::Response &response) {
-  std::string pageFilter = request.has_param("page") ? request.get_param_value("page") : guestbookPage;
-  if (!isValidPage(pageFilter)) {
+void handle_get_messages(const httplib::Request &request, httplib::Response &response) {
+  std::string page_filter = request.has_param("page") ? request.get_param_value("page") : guestbook_page;
+  if (!is_valid_page(page_filter)) {
     response.status = 400;
     return;
   }
 
-  SqliteConnection database(messagesDbFilePath);
-  if (!openDatabaseOrSendError(database, response)) return;
-  sendJson(response, 200, listMessagesJson(database.handle(), "approved", false, pageFilter));
+  SqliteConnection database(messages_db_file_path);
+  if (!open_database_or_send_error(database, response)) return;
+  send_json(response, 200, list_messages_json(database.handle(), "approved", false, page_filter));
 }
 
-void handleGetPendingMessages(const httplib::Request &request, httplib::Response &response) {
-  SqliteConnection database(messagesDbFilePath);
-  if (!openDatabaseOrSendError(database, response)) return;
-  sendJson(response, 200, listMessagesJson(database.handle(), "pending", true, ""));
+void handle_get_pending_messages(const httplib::Request &request, httplib::Response &response) {
+  SqliteConnection database(messages_db_file_path);
+  if (!open_database_or_send_error(database, response)) return;
+  send_json(response, 200, list_messages_json(database.handle(), "pending", true, ""));
 }
 
-void handleApproveMessage(const httplib::Request &request, httplib::Response &response) {
-  std::optional<sqlite3_int64> messageId = getIdParamOrSendNotFound(request, response);
-  if (!messageId) return;
+void handle_approve_message(const httplib::Request &request, httplib::Response &response) {
+  std::optional<sqlite3_int64> message_id = get_id_param_or_send_not_found(request, response);
+  if (!message_id) return;
 
-  SqliteConnection database(messagesDbFilePath);
-  if (!openDatabaseOrSendError(database, response)) return;
-  response.status = approveMessage(database.handle(), *messageId, readReplyText(request.body)) ? 200 : 404;
+  SqliteConnection database(messages_db_file_path);
+  if (!open_database_or_send_error(database, response)) return;
+  response.status = approve_message(database.handle(), *message_id, read_reply_text(request.body)) ? 200 : 404;
 }
 
-void handleRejectMessage(const httplib::Request &request, httplib::Response &response) {
-  std::optional<sqlite3_int64> messageId = getIdParamOrSendNotFound(request, response);
-  if (!messageId) return;
+void handle_reject_message(const httplib::Request &request, httplib::Response &response) {
+  std::optional<sqlite3_int64> message_id = get_id_param_or_send_not_found(request, response);
+  if (!message_id) return;
 
-  SqliteConnection database(messagesDbFilePath);
-  if (!openDatabaseOrSendError(database, response)) return;
-  response.status = rejectMessage(database.handle(), *messageId) ? 200 : 404;
+  SqliteConnection database(messages_db_file_path);
+  if (!open_database_or_send_error(database, response)) return;
+  response.status = reject_message(database.handle(), *message_id) ? 200 : 404;
 }
 
-void handleReplyToMessage(const httplib::Request &request, httplib::Response &response) {
-  std::optional<sqlite3_int64> messageId = getIdParamOrSendNotFound(request, response);
-  if (!messageId) return;
+void handle_reply_to_message(const httplib::Request &request, httplib::Response &response) {
+  std::optional<sqlite3_int64> message_id = get_id_param_or_send_not_found(request, response);
+  if (!message_id) return;
 
-  std::string replyText = readReplyText(request.body);
-  if (replyText.empty()) {
-    sendMessageError(response, 400, "reply_message can't be empty.");
+  std::string reply_text = read_reply_text(request.body);
+  if (reply_text.empty()) {
+    send_message_error(response, 400, "reply_message can't be empty.");
     return;
   }
 
-  SqliteConnection database(messagesDbFilePath);
-  if (!openDatabaseOrSendError(database, response)) return;
-  response.status = replyToMessage(database.handle(), *messageId, replyText) ? 200 : 404;
+  SqliteConnection database(messages_db_file_path);
+  if (!open_database_or_send_error(database, response)) return;
+  response.status = reply_to_message(database.handle(), *message_id, reply_text) ? 200 : 404;
 }
 
-void initMessagesDb() {
-  SqliteConnection database(messagesDbFilePath);
-  if (!database.isOpen()) return;
+void init_messages_db() {
+  SqliteConnection database(messages_db_file_path);
+  if (!database.is_open()) return;
 
-  const char *createTableSql =
+  const char *create_table_sql =
     "CREATE TABLE IF NOT EXISTS messages ("
     "  id            INTEGER PRIMARY KEY AUTOINCREMENT,"
     "  name          TEXT,"
@@ -570,129 +570,129 @@ void initMessagesDb() {
     "  page          TEXT NOT NULL DEFAULT 'guestbook',"
     "  created_at    TEXT NOT NULL DEFAULT (datetime('now'))"
     ");";
-  sqlite3_exec(database.handle(), createTableSql, nullptr, nullptr, nullptr);
+  sqlite3_exec(database.handle(), create_table_sql, nullptr, nullptr, nullptr);
 
-  const char *createIndexSql =
+  const char *create_index_sql =
     "CREATE INDEX IF NOT EXISTS idx_messages_ip_created ON messages(ip_hash, created_at);";
-  sqlite3_exec(database.handle(), createIndexSql, nullptr, nullptr, nullptr);
+  sqlite3_exec(database.handle(), create_index_sql, nullptr, nullptr, nullptr);
 }
 
-void registerMessageRoutes(httplib::Server &server) {
-  server.Post("/api/messages", handlePostMessage);
-  server.Get("/api/messages", handleGetMessages);
-  server.Get("/api/messages/pending", handleGetPendingMessages);
-  server.Post("/api/messages/:id/approve", handleApproveMessage);
-  server.Post("/api/messages/:id/reject", handleRejectMessage);
-  server.Post("/api/messages/:id/reply", handleReplyToMessage);
+void register_message_routes(httplib::Server &server) {
+  server.Post("/api/messages", handle_post_message);
+  server.Get("/api/messages", handle_get_messages);
+  server.Get("/api/messages/pending", handle_get_pending_messages);
+  server.Post("/api/messages/:id/approve", handle_approve_message);
+  server.Post("/api/messages/:id/reject", handle_reject_message);
+  server.Post("/api/messages/:id/reply", handle_reply_to_message);
 }
 
-bool sourcePageLinksToTarget(const std::string &sourcePageHtml, const std::string &targetUrl) {
-  return sourcePageHtml.find(targetUrl) != std::string::npos;
+bool source_page_links_to_target(const std::string &source_page_html, const std::string &target_url) {
+  return source_page_html.find(target_url) != std::string::npos;
 }
 
 // WARN: No real DOM/mf2 parsing yet but good enough to pre-sort the moderation queue
-std::string classifyMentionRelationshipType(const std::string &sourcePageHtml, const std::string &targetUrl) {
-  size_t targetPosition = sourcePageHtml.find(targetUrl);
-  if (targetPosition == std::string::npos) return "mention";
+std::string classify_mention_relationship_type(const std::string &source_page_html, const std::string &target_url) {
+  size_t target_position = source_page_html.find(target_url);
+  if (target_position == std::string::npos) return "mention";
 
-  size_t windowStartPosition = targetPosition > 500 ? targetPosition - 500 : 0;
-  std::string precedingHtmlWindow = sourcePageHtml.substr(windowStartPosition, targetPosition - windowStartPosition);
+  size_t window_start_position = target_position > 500 ? target_position - 500 : 0;
+  std::string preceding_html_window = source_page_html.substr(window_start_position, target_position - window_start_position);
 
-  if (precedingHtmlWindow.find("u-in-reply-to") != std::string::npos) return "reply";
-  if (precedingHtmlWindow.find("u-like-of") != std::string::npos) return "like";
-  if (precedingHtmlWindow.find("u-repost-of") != std::string::npos) return "repost";
+  if (preceding_html_window.find("u-in-reply-to") != std::string::npos) return "reply";
+  if (preceding_html_window.find("u-like-of") != std::string::npos) return "like";
+  if (preceding_html_window.find("u-repost-of") != std::string::npos) return "repost";
   return "mention";
 }
 
 struct MentionAuthor {
-  std::string displayName;
-  std::string profileUrl;
-  std::string photoUrl;
+  std::string display_name;
+  std::string profile_url;
+  std::string photo_url;
 };
 
-std::string firstCaptureOrEmpty(const std::string &text, const std::regex &pattern) {
+std::string first_capture_or_empty(const std::string &text, const std::regex &pattern) {
   std::smatch match;
   return std::regex_search(text, match, pattern) ? match[1].str() : "";
 }
 
 // WARN: Same issue as above
-MentionAuthor extractAuthorHcard(const std::string &sourcePageHtml) {
-  static const std::regex hcardMarkerPattern(R"(class=["'][^"']*\bp-author\b[^"']*\bh-card\b[^"']*["'])");
-  static const std::regex singleTagPattern(
+MentionAuthor extract_author_hcard(const std::string &source_page_html) {
+  static const std::regex hcard_marker_pattern(R"(class=["'][^"']*\bp-author\b[^"']*\bh-card\b[^"']*["'])");
+  static const std::regex single_tag_pattern(
     R"(<a[^>]*class=["'][^"']*\bp-author\b[^"']*\bh-card\b[^"']*["'][^>]*href=["']([^"']+)["'][^>]*>([^<]*)</a>)");
-  static const std::regex nameTagPattern(R"(class=["'][^"']*\bp-name\b[^"']*["'][^>]*>([^<]*)<)");
-  static const std::regex urlTagPattern(R"(class=["'][^"']*\bu-url\b[^"']*["'][^>]*href=["']([^"']+)["'])");
-  static const std::regex photoTagPattern(R"(class=["'][^"']*\bu-photo\b[^"']*["'][^>]*src=["']([^"']+)["'])");
+  static const std::regex name_tag_pattern(R"(class=["'][^"']*\bp-name\b[^"']*["'][^>]*>([^<]*)<)");
+  static const std::regex url_tag_pattern(R"(class=["'][^"']*\bu-url\b[^"']*["'][^>]*href=["']([^"']+)["'])");
+  static const std::regex photo_tag_pattern(R"(class=["'][^"']*\bu-photo\b[^"']*["'][^>]*src=["']([^"']+)["'])");
 
   MentionAuthor author;
 
-  std::smatch hcardMarkerMatch;
-  if (!std::regex_search(sourcePageHtml, hcardMarkerMatch, hcardMarkerPattern)) return author;
+  std::smatch hcard_marker_match;
+  if (!std::regex_search(source_page_html, hcard_marker_match, hcard_marker_pattern)) return author;
 
-  size_t openingTagStart = sourcePageHtml.rfind('<', hcardMarkerMatch.position(0));
-  if (openingTagStart == std::string::npos) return author;
+  size_t opening_tag_start = source_page_html.rfind('<', hcard_marker_match.position(0));
+  if (opening_tag_start == std::string::npos) return author;
 
-  size_t searchWindowEnd = std::min(sourcePageHtml.size(), openingTagStart + 800);
-  std::string searchWindow = sourcePageHtml.substr(openingTagStart, searchWindowEnd - openingTagStart);
+  size_t search_window_end = std::min(source_page_html.size(), opening_tag_start + 800);
+  std::string search_window = source_page_html.substr(opening_tag_start, search_window_end - opening_tag_start);
 
-  std::smatch singleTagMatch;
-  if (std::regex_search(searchWindow, singleTagMatch, singleTagPattern)) {
-    author.profileUrl = singleTagMatch[1].str();
-    author.displayName = trimWhitespace(singleTagMatch[2].str());
+  std::smatch single_tag_match;
+  if (std::regex_search(search_window, single_tag_match, single_tag_pattern)) {
+    author.profile_url = single_tag_match[1].str();
+    author.display_name = trim_whitespace(single_tag_match[2].str());
   } else {
-    author.displayName = trimWhitespace(firstCaptureOrEmpty(searchWindow, nameTagPattern));
-    author.profileUrl = firstCaptureOrEmpty(searchWindow, urlTagPattern);
+    author.display_name = trim_whitespace(first_capture_or_empty(search_window, name_tag_pattern));
+    author.profile_url = first_capture_or_empty(search_window, url_tag_pattern);
   }
-  author.photoUrl = firstCaptureOrEmpty(searchWindow, photoTagPattern);
+  author.photo_url = first_capture_or_empty(search_window, photo_tag_pattern);
   return author;
 }
 
-std::string stripHtmlTags(const std::string &html) {
-  std::string plainText;
-  plainText.reserve(html.size());
-  bool insideTag = false;
+std::string strip_html_tags(const std::string &html) {
+  std::string plain_text;
+  plain_text.reserve(html.size());
+  bool inside_tag = false;
   for (char character : html) {
     if (character == '<') {
-      insideTag = true;
+      inside_tag = true;
       continue;
     }
     if (character == '>') {
-      insideTag = false;
+      inside_tag = false;
       continue;
     }
-    if (!insideTag) plainText += character;
+    if (!inside_tag) plain_text += character;
   }
-  return plainText;
+  return plain_text;
 }
 
-std::string extractContentExcerpt(const std::string &sourcePageHtml) {
-  static const std::regex econtentMarkerPattern(R"(class=["'][^"']*\be-content\b[^"']*["'])");
-  static const std::regex whitespaceRunPattern(R"(\s+)");
-  const size_t excerptSearchLength = 2000;
-  const size_t maxExcerptChars = 280;
+std::string extract_content_excerpt(const std::string &source_page_html) {
+  static const std::regex econtent_marker_pattern(R"(class=["'][^"']*\be-content\b[^"']*["'])");
+  static const std::regex whitespace_run_pattern(R"(\s+)");
+  const size_t excerpt_search_length = 2000;
+  const size_t max_excerpt_chars = 280;
 
-  std::smatch econtentMarkerMatch;
-  if (!std::regex_search(sourcePageHtml, econtentMarkerMatch, econtentMarkerPattern)) return "";
+  std::smatch econtent_marker_match;
+  if (!std::regex_search(source_page_html, econtent_marker_match, econtent_marker_pattern)) return "";
 
-  size_t contentTagEnd = sourcePageHtml.find('>', econtentMarkerMatch.position(0));
-  if (contentTagEnd == std::string::npos) return "";
+  size_t content_tag_end = source_page_html.find('>', econtent_marker_match.position(0));
+  if (content_tag_end == std::string::npos) return "";
 
-  size_t excerptStart = contentTagEnd + 1;
-  size_t excerptEnd = std::min(sourcePageHtml.size(), excerptStart + excerptSearchLength);
-  std::string excerptText =
-    trimWhitespace(stripHtmlTags(sourcePageHtml.substr(excerptStart, excerptEnd - excerptStart)));
-  excerptText = std::regex_replace(excerptText, whitespaceRunPattern, " ");
-  if (excerptText.size() <= maxExcerptChars) return excerptText;
+  size_t excerpt_start = content_tag_end + 1;
+  size_t excerpt_end = std::min(source_page_html.size(), excerpt_start + excerpt_search_length);
+  std::string excerpt_text =
+    trim_whitespace(strip_html_tags(source_page_html.substr(excerpt_start, excerpt_end - excerpt_start)));
+  excerpt_text = std::regex_replace(excerpt_text, whitespace_run_pattern, " ");
+  if (excerpt_text.size() <= max_excerpt_chars) return excerpt_text;
 
-  size_t cutPosition = excerptText.rfind(' ', maxExcerptChars);
-  if (cutPosition == std::string::npos || cutPosition == 0) cutPosition = maxExcerptChars;
-  return excerptText.substr(0, cutPosition) + "…";
+  size_t cut_position = excerpt_text.rfind(' ', max_excerpt_chars);
+  if (cut_position == std::string::npos || cut_position == 0) cut_position = max_excerpt_chars;
+  return excerpt_text.substr(0, cut_position) + "…";
 }
 
-void upsertWebmentionRecord(sqlite3 *databaseHandle, const std::string &sourceUrl, const std::string &targetUrl,
-                            const std::string &relationshipType, const MentionAuthor &author,
-                            const std::string &contentExcerpt, const std::string &visitorIpHash) {
-  SqliteStatement statement(databaseHandle,
+void upsert_webmention_record(sqlite3 *database_handle, const std::string &source_url, const std::string &target_url,
+                            const std::string &relationship_type, const MentionAuthor &author,
+                            const std::string &content_excerpt, const std::string &visitor_ip_hash) {
+  SqliteStatement statement(database_handle,
                             "INSERT INTO webmention_log (source, target, type, author_name, author_url, author_photo, content, ip_hash) "
                             "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
                             "ON CONFLICT(source, target) DO UPDATE SET "
@@ -700,130 +700,130 @@ void upsertWebmentionRecord(sqlite3 *databaseHandle, const std::string &sourceUr
                             "author_url = excluded.author_url, author_photo = excluded.author_photo, "
                             "content = excluded.content, "
                             "status = 'pending', created_at = datetime('now')");
-  if (!statement.isPrepared()) return;
+  if (!statement.is_prepared()) return;
 
-  statement.bindText(1, sourceUrl);
-  statement.bindText(2, targetUrl);
-  statement.bindText(3, relationshipType);
-  statement.bindOptionalText(4, author.displayName);
-  statement.bindOptionalText(5, author.profileUrl);
-  statement.bindOptionalText(6, author.photoUrl);
-  statement.bindOptionalText(7, contentExcerpt);
-  statement.bindText(8, visitorIpHash);
+  statement.bind_text(1, source_url);
+  statement.bind_text(2, target_url);
+  statement.bind_text(3, relationship_type);
+  statement.bind_optional_text(4, author.display_name);
+  statement.bind_optional_text(5, author.profile_url);
+  statement.bind_optional_text(6, author.photo_url);
+  statement.bind_optional_text(7, content_excerpt);
+  statement.bind_text(8, visitor_ip_hash);
   statement.execute();
 }
 
-json listWebmentionsJson(sqlite3 *databaseHandle, const std::string &statusFilter,
-                         const std::string &targetUrlFilter) {
-  json mentionsJson = json::array();
-  bool hasTargetFilter = !targetUrlFilter.empty();
+json list_webmentions_json(sqlite3 *database_handle, const std::string &status_filter,
+                         const std::string &target_url_filter) {
+  json mentions_json = json::array();
+  bool has_target_filter = !target_url_filter.empty();
 
-  std::string sqlQuery =
+  std::string sql_query =
     "SELECT id, source, target, type, author_name, author_url, content, created_at "
     "FROM webmention_log WHERE status = ?";
-  if (hasTargetFilter) sqlQuery += " AND target = ?";
-  sqlQuery += " ORDER BY created_at DESC";
+  if (has_target_filter) sql_query += " AND target = ?";
+  sql_query += " ORDER BY created_at DESC";
 
-  SqliteStatement statement(databaseHandle, sqlQuery);
-  if (!statement.isPrepared()) return mentionsJson;
+  SqliteStatement statement(database_handle, sql_query);
+  if (!statement.is_prepared()) return mentions_json;
 
-  statement.bindText(1, statusFilter);
-  if (hasTargetFilter) statement.bindText(2, targetUrlFilter);
+  statement.bind_text(1, status_filter);
+  if (has_target_filter) statement.bind_text(2, target_url_filter);
 
-  while (statement.stepRow()) {
+  while (statement.step_row()) {
     json mention;
-    mention["id"] = statement.columnInt64(0);
-    mention["source"] = statement.columnTextOrNull(1);
-    mention["target"] = statement.columnTextOrNull(2);
-    mention["type"] = statement.columnTextOrNull(3);
-    mention["author_name"] = statement.columnTextOrNull(4);
-    mention["author_url"] = statement.columnTextOrNull(5);
-    mention["content"] = statement.columnTextOrNull(6);
-    mention["created_at"] = statement.columnTextOrNull(7);
-    mentionsJson.push_back(mention);
+    mention["id"] = statement.column_int64(0);
+    mention["source"] = statement.column_text_or_null(1);
+    mention["target"] = statement.column_text_or_null(2);
+    mention["type"] = statement.column_text_or_null(3);
+    mention["author_name"] = statement.column_text_or_null(4);
+    mention["author_url"] = statement.column_text_or_null(5);
+    mention["content"] = statement.column_text_or_null(6);
+    mention["created_at"] = statement.column_text_or_null(7);
+    mentions_json.push_back(mention);
   }
-  return mentionsJson;
+  return mentions_json;
 }
 
-bool setWebmentionStatus(sqlite3 *databaseHandle, sqlite3_int64 mentionId, const std::string &newStatus) {
-  SqliteStatement statement(databaseHandle, "UPDATE webmention_log SET status = ? WHERE id = ?");
-  if (!statement.isPrepared()) return false;
+bool set_webmention_status(sqlite3 *database_handle, sqlite3_int64 mention_id, const std::string &new_status) {
+  SqliteStatement statement(database_handle, "UPDATE webmention_log SET status = ? WHERE id = ?");
+  if (!statement.is_prepared()) return false;
 
-  statement.bindText(1, newStatus);
-  statement.bindInt64(2, mentionId);
-  return statement.executeAndCheckAnyRowChanged();
+  statement.bind_text(1, new_status);
+  statement.bind_int64(2, mention_id);
+  return statement.execute_and_check_any_row_changed();
 }
 
-void handlePostWebmention(const httplib::Request &request, httplib::Response &response) {
-  std::string sourceUrl = request.get_param_value("source");
-  std::string targetUrl = request.get_param_value("target");
+void handle_post_webmention(const httplib::Request &request, httplib::Response &response) {
+  std::string source_url = request.get_param_value("source");
+  std::string target_url = request.get_param_value("target");
 
-  if (sourceUrl.empty() || targetUrl.empty()) {
-    sendJson(response, 400, json{{"error", "source and target are required"}});
+  if (source_url.empty() || target_url.empty()) {
+    send_json(response, 400, json{{"error", "source and target are required"}});
     return;
   }
-  if (sourceUrl == targetUrl) {
-    sendJson(response, 400, json{{"error", "source and target must differ"}});
+  if (source_url == target_url) {
+    send_json(response, 400, json{{"error", "source and target must differ"}});
     return;
   }
-  if (!isUrlOnThisSite(targetUrl)) {
-    sendJson(response, 400, json{{"error", "target is not on this site"}});
+  if (!is_url_on_this_site(target_url)) {
+    send_json(response, 400, json{{"error", "target is not on this site"}});
     return;
   }
 
-  std::string visitorIpHash = hashIpAddress(getVisitorIpAddress(request));
+  std::string visitor_ip_hash = hash_ip_address(get_visitor_ip_address(request));
 
-  SqliteConnection database(webmentionDbFilePath);
-  if (!openDatabaseOrSendError(database, response)) return;
+  SqliteConnection database(webmention_db_file_path);
+  if (!open_database_or_send_error(database, response)) return;
 
-  if (tooManyRecentSubmissions(database.handle(), "webmention_log", visitorIpHash, maxWebmentionsPerHour)) {
+  if (too_many_recent_submissions(database.handle(), "webmention_log", visitor_ip_hash, max_webmentions_per_hour)) {
     response.status = 429;
     return;
   }
 
-  std::optional<std::string> sourcePageHtml = fetchUrlBody(sourceUrl);
-  if (!sourcePageHtml || !sourcePageLinksToTarget(*sourcePageHtml, targetUrl)) {
-    sendJson(response, 400, json{{"error", "source does not link to target"}});
+  std::optional<std::string> source_page_html = fetch_url_body(source_url);
+  if (!source_page_html || !source_page_links_to_target(*source_page_html, target_url)) {
+    send_json(response, 400, json{{"error", "source does not link to target"}});
     return;
   }
 
-  std::string relationshipType = classifyMentionRelationshipType(*sourcePageHtml, targetUrl);
-  MentionAuthor author = extractAuthorHcard(*sourcePageHtml);
-  std::string contentExcerpt = extractContentExcerpt(*sourcePageHtml);
-  upsertWebmentionRecord(database.handle(), sourceUrl, targetUrl, relationshipType, author, contentExcerpt,
-                         visitorIpHash);
+  std::string relationship_type = classify_mention_relationship_type(*source_page_html, target_url);
+  MentionAuthor author = extract_author_hcard(*source_page_html);
+  std::string content_excerpt = extract_content_excerpt(*source_page_html);
+  upsert_webmention_record(database.handle(), source_url, target_url, relationship_type, author, content_excerpt,
+                         visitor_ip_hash);
 
-  sendJson(response, 202, json{{"status", "accepted"}});
+  send_json(response, 202, json{{"status", "accepted"}});
 }
 
-void handleGetWebmentions(const httplib::Request &request, httplib::Response &response) {
-  SqliteConnection database(webmentionDbFilePath);
-  if (!openDatabaseOrSendError(database, response)) return;
-  sendJson(response, 200,
-           listWebmentionsJson(database.handle(), "approved", request.get_param_value("target")));
+void handle_get_webmentions(const httplib::Request &request, httplib::Response &response) {
+  SqliteConnection database(webmention_db_file_path);
+  if (!open_database_or_send_error(database, response)) return;
+  send_json(response, 200,
+           list_webmentions_json(database.handle(), "approved", request.get_param_value("target")));
 }
 
-void handleGetPendingWebmentions(const httplib::Request &request, httplib::Response &response) {
-  SqliteConnection database(webmentionDbFilePath);
-  if (!openDatabaseOrSendError(database, response)) return;
-  sendJson(response, 200, listWebmentionsJson(database.handle(), "pending", ""));
+void handle_get_pending_webmentions(const httplib::Request &request, httplib::Response &response) {
+  SqliteConnection database(webmention_db_file_path);
+  if (!open_database_or_send_error(database, response)) return;
+  send_json(response, 200, list_webmentions_json(database.handle(), "pending", ""));
 }
 
-void handleSetWebmentionStatus(const httplib::Request &request, httplib::Response &response,
-                               const std::string &newStatus) {
-  std::optional<sqlite3_int64> mentionId = getIdParamOrSendNotFound(request, response);
-  if (!mentionId) return;
+void handle_set_webmention_status(const httplib::Request &request, httplib::Response &response,
+                               const std::string &new_status) {
+  std::optional<sqlite3_int64> mention_id = get_id_param_or_send_not_found(request, response);
+  if (!mention_id) return;
 
-  SqliteConnection database(webmentionDbFilePath);
-  if (!openDatabaseOrSendError(database, response)) return;
-  response.status = setWebmentionStatus(database.handle(), *mentionId, newStatus) ? 200 : 404;
+  SqliteConnection database(webmention_db_file_path);
+  if (!open_database_or_send_error(database, response)) return;
+  response.status = set_webmention_status(database.handle(), *mention_id, new_status) ? 200 : 404;
 }
 
-void initWebmentionDb() {
-  SqliteConnection database(webmentionDbFilePath);
-  if (!database.isOpen()) return;
+void init_webmention_db() {
+  SqliteConnection database(webmention_db_file_path);
+  if (!database.is_open()) return;
 
-  const char *createTableSql =
+  const char *create_table_sql =
     "CREATE TABLE IF NOT EXISTS webmention_log ("
     "  id           INTEGER PRIMARY KEY AUTOINCREMENT,"
     "  source       TEXT NOT NULL,"
@@ -838,33 +838,33 @@ void initWebmentionDb() {
     "  created_at   TEXT NOT NULL DEFAULT (datetime('now')),"
     "  UNIQUE(source, target)"
     ");";
-  sqlite3_exec(database.handle(), createTableSql, nullptr, nullptr, nullptr);
+  sqlite3_exec(database.handle(), create_table_sql, nullptr, nullptr, nullptr);
 
-  const char *createIndexSql =
+  const char *create_index_sql =
     "CREATE INDEX IF NOT EXISTS idx_webmention_target_status ON webmention_log(target, status);";
-  sqlite3_exec(database.handle(), createIndexSql, nullptr, nullptr, nullptr);
+  sqlite3_exec(database.handle(), create_index_sql, nullptr, nullptr, nullptr);
 }
 
-void registerWebmentionRoutes(httplib::Server &server) {
-  server.Post("/api/webmention", handlePostWebmention);
-  server.Get("/api/webmentions", handleGetWebmentions);
-  server.Get("/api/webmentions/pending", handleGetPendingWebmentions);
+void register_webmention_routes(httplib::Server &server) {
+  server.Post("/api/webmention", handle_post_webmention);
+  server.Get("/api/webmentions", handle_get_webmentions);
+  server.Get("/api/webmentions/pending", handle_get_pending_webmentions);
   server.Post("/api/webmentions/:id/approve", [](const httplib::Request &request, httplib::Response &response) {
-    handleSetWebmentionStatus(request, response, "approved");
+    handle_set_webmention_status(request, response, "approved");
   });
   server.Post("/api/webmentions/:id/reject", [](const httplib::Request &request, httplib::Response &response) {
-    handleSetWebmentionStatus(request, response, "rejected");
+    handle_set_webmention_status(request, response, "rejected");
   });
 }
 
-void handleHealthCheck(const httplib::Request &request, httplib::Response &response) {
+void handle_health_check(const httplib::Request &request, httplib::Response &response) {
   response.set_content("ok", "text/plain");
 }
 
 int main() {
-  initReactionsDb();
-  initMessagesDb();
-  initWebmentionDb();
+  init_reactions_db();
+  init_messages_db();
+  init_webmention_db();
 
   httplib::Server server;
   server.set_default_headers({
@@ -873,11 +873,11 @@ int main() {
     {"Access-Control-Allow-Headers", "Content-Type"}
   });
 
-  server.Get("/health", handleHealthCheck);
+  server.Get("/health", handle_health_check);
 
-  registerReactionRoutes(server);
-  registerMessageRoutes(server);
-  registerWebmentionRoutes(server);
+  register_reaction_routes(server);
+  register_message_routes(server);
+  register_webmention_routes(server);
 
-  server.listen("0.0.0.0", serverPortNumber);
+  server.listen("0.0.0.0", server_port_number);
 }
