@@ -18,74 +18,77 @@ import (
 )
 
 const (
-	repoRoot                 = "/home/lecaseus/selfhosted/www"
-	postsDir                 = repoRoot + "/content/posts"
-	notesContentDir          = repoRoot + "/content/notes"
-	siteBaseURL              = "https://cheztervargas.com"
-	defaultEditor            = "hx"
-	defaultLevel             = "note"
-	frontmatterDateLayout    = "2006-01-02T15:04:05-07:00"
-	webmentionRequestTimeout = 15 * time.Second
-	maxDiscoveryBodyBytes    = 1 << 20
+	repo_root                  = "/home/lecaseus/selfhosted/www"
+	posts_dir                  = repo_root + "/content/posts"
+	notes_content_dir          = repo_root + "/content/notes"
+	site_base_url              = "https://cheztervargas.com"
+	default_editor             = "hx"
+	default_level              = "note"
+	frontmatter_date_layout    = "2006-01-02T15:04:05-07:00"
+	webmention_request_timeout = 15 * time.Second
+	max_discovery_body_bytes   = 1 << 20
 )
 
 // each level needs a matching .entry-row .lvl[data-lvl="..."] rule in styles.css
-var allowedLevels = []string{"info", "warn", "note"}
+var allowed_levels = []string{"info", "warn", "note"}
 
-var errUsage = errors.New("usage")
+// each kind needs a matching entry under params.note_kinds in hugo.toml
+var allowed_kinds = []string{"reply", "like", "bookmark", "quote"}
+
+var err_usage = errors.New("usage")
 
 var (
-	nonAlphanumericOrSpace = regexp.MustCompile(`[^a-z0-9\s]`)
-	whitespaceRun          = regexp.MustCompile(`\s+`)
-	dashRun                = regexp.MustCompile(`-+`)
-	webmentionLinkHeader   = regexp.MustCompile(`<([^>]+)>;\s*rel="?webmention"?`)
-	webmentionLinkTag      = regexp.MustCompile(`<link[^>]+rel=["']webmention["'][^>]+href=["']([^"']+)["']|<link[^>]+href=["']([^"']+)["'][^>]+rel=["']webmention["']`)
+	non_alphanumeric_or_space = regexp.MustCompile(`[^a-z0-9\s]`)
+	whitespace_run            = regexp.MustCompile(`\s+`)
+	dash_run                  = regexp.MustCompile(`-+`)
+	webmention_link_header    = regexp.MustCompile(`<([^>]+)>;\s*rel="?webmention"?`)
+	webmention_link_tag       = regexp.MustCompile(`<link[^>]+rel=["']webmention["'][^>]+href=["']([^"']+)["']|<link[^>]+href=["']([^"']+)["'][^>]+rel=["']webmention["']`)
 )
 
 var (
-	standardInput = bufio.NewScanner(os.Stdin)
-	httpClient    = &http.Client{Timeout: webmentionRequestTimeout}
+	standard_input = bufio.NewScanner(os.Stdin)
+	http_client    = &http.Client{Timeout: webmention_request_timeout}
 )
 
 func main() {
-	err := runCommand(os.Args[1:])
+	err := run_command(os.Args[1:])
 	if err == nil {
 		return
 	}
-	if errors.Is(err, errUsage) {
-		printUsage()
+	if errors.Is(err, err_usage) {
+		print_usage()
 		os.Exit(1)
 	}
 	fmt.Fprintln(os.Stderr, "error:", err)
 	os.Exit(1)
 }
 
-func runCommand(args []string) error {
+func run_command(args []string) error {
 	if len(args) == 0 {
-		return errUsage
+		return err_usage
 	}
 
 	switch args[0] {
 	case "blog":
 		if len(args) != 2 {
-			return errUsage
+			return err_usage
 		}
-		return runPost(args[1])
+		return run_post(args[1])
 	case "note":
-		return runNote()
+		return run_note()
 	default:
-		return errUsage
+		return err_usage
 	}
 }
 
-func printUsage() {
+func print_usage() {
 	fmt.Fprintln(os.Stderr, "usage:")
 	fmt.Fprintln(os.Stderr, "  publish blog <path-to-md-file-in-posts-dir>")
 	fmt.Fprintln(os.Stderr, "  publish note")
 }
 
-func runNote() error {
-	body, err := composeInEditor("cv-note-*.md")
+func run_note() error {
+	body, err := compose_in_editor("cv-note-*.md")
 	if err != nil {
 		return err
 	}
@@ -94,173 +97,159 @@ func runNote() error {
 		return errors.New("note body can't be empty")
 	}
 
-	level := pickLevel()
-	tags := splitTags(prompt("tags (comma-separated, optional): "))
-	sourceURL := prompt("source url (optional -- sends a webmention): ")
-	mentionType := mentionTypeFor(body, sourceURL)
+	level := pick_level()
+	tags := split_tags(prompt("tags (comma-separated, optional): "))
+	source_url := prompt("source url (optional -- sends a webmention): ")
+	entry_kind := ""
+	if source_url != "" {
+		entry_kind = pick_kind(suggest_kind(body))
+	}
 
-	id, err := nextNoteID()
+	id, err := next_note_id()
 	if err != nil {
 		return err
 	}
 
-	frontmatter := buildNoteFrontmatter(id, time.Now(), level, body, sourceURL, mentionType, tags)
-	notePath := filepath.Join(notesContentDir, fmt.Sprintf("%d.md", id))
-	if err := writeAtomic(notePath, frontmatter+body+"\n"); err != nil {
-		return fmt.Errorf("writing %s: %w", notePath, err)
+	frontmatter := build_note_frontmatter(id, time.Now(), level, body, source_url, entry_kind, tags)
+	note_path := filepath.Join(notes_content_dir, fmt.Sprintf("%d.md", id))
+	if err := write_atomic(note_path, frontmatter+body+"\n"); err != nil {
+		return fmt.Errorf("writing %s: %w", note_path, err)
 	}
 
-	if err := runHugoBuild(); err != nil {
+	if err := run_hugo_build(); err != nil {
 		return err
 	}
 
-	sendWebmentionOrWarn(fmt.Sprintf("%s/notes/%d/", siteBaseURL, id), sourceURL)
+	send_webmention_or_warn(fmt.Sprintf("%s/notes/%d/", site_base_url, id), source_url)
 
 	fmt.Printf("note published\n  id: %d\n  lvl: %s\n  permalink: /notes/%d/\n", id, level, id)
-	if sourceURL != "" {
-		fmt.Printf("  source: %s (%s)\n", sourceURL, mentionType)
+	if source_url != "" {
+		fmt.Printf("  source: %s (%s)\n", source_url, entry_kind)
 	}
 	return nil
 }
 
-func runPost(draftPath string) error {
-	absoluteDraftPath, err := filepath.Abs(draftPath)
+func run_post(draft_path string) error {
+	absolute_draft_path, err := filepath.Abs(draft_path)
 	if err != nil {
 		return fmt.Errorf("resolving path: %w", err)
 	}
-	if filepath.Dir(absoluteDraftPath) != postsDir {
-		return fmt.Errorf("%s is not directly inside %s", absoluteDraftPath, postsDir)
+	if filepath.Dir(absolute_draft_path) != posts_dir {
+		return fmt.Errorf("%s is not directly inside %s", absolute_draft_path, posts_dir)
 	}
-	if filepath.Ext(absoluteDraftPath) != ".md" {
-		return fmt.Errorf("%s is not a .md file", absoluteDraftPath)
+	if filepath.Ext(absolute_draft_path) != ".md" {
+		return fmt.Errorf("%s is not a .md file", absolute_draft_path)
 	}
 
-	body, err := os.ReadFile(absoluteDraftPath)
+	body, err := os.ReadFile(absolute_draft_path)
 	if err != nil {
-		return fmt.Errorf("reading %s: %w", absoluteDraftPath, err)
+		return fmt.Errorf("reading %s: %w", absolute_draft_path, err)
 	}
 
-	title := strings.TrimSuffix(filepath.Base(absoluteDraftPath), ".md")
+	title := strings.TrimSuffix(filepath.Base(absolute_draft_path), ".md")
 	slug := slugify(title)
 	if slug == "" {
 		return fmt.Errorf("title %q produces an empty slug", title)
 	}
 
-	publishedPath := filepath.Join(postsDir, slug+".md")
-	if publishedPath != absoluteDraftPath && fileExists(publishedPath) {
-		return fmt.Errorf("slug %q already exists at %s; rename the file or resolve the collision", slug, publishedPath)
+	published_path := filepath.Join(posts_dir, slug+".md")
+	if published_path != absolute_draft_path && file_exists(published_path) {
+		return fmt.Errorf("slug %q already exists at %s; rename the file or resolve the collision", slug, published_path)
 	}
 
 	summary := prompt("summary: ")
-	tags := splitTags(prompt("tags (comma-separated): "))
-	inReplyTo := prompt("in reply to (url, optional): ")
+	tags := split_tags(prompt("tags (comma-separated): "))
 
-	date := time.Now().Format(frontmatterDateLayout)
-	frontmatter := buildFrontmatter(title, slug, date, summary, inReplyTo, tags)
-	if err := writeAtomic(publishedPath, frontmatter+string(body)); err != nil {
-		return fmt.Errorf("writing %s: %w", publishedPath, err)
+	date := time.Now().Format(frontmatter_date_layout)
+	frontmatter := build_frontmatter(title, slug, date, summary, tags)
+	if err := write_atomic(published_path, frontmatter+string(body)); err != nil {
+		return fmt.Errorf("writing %s: %w", published_path, err)
 	}
 
-	if err := removeOriginalDraft(absoluteDraftPath, publishedPath); err != nil {
+	if err := remove_original_draft(absolute_draft_path, published_path); err != nil {
 		return err
 	}
 
-	if err := runHugoBuild(); err != nil {
+	if err := run_hugo_build(); err != nil {
 		return err
 	}
 
-	sendWebmentionOrWarn(fmt.Sprintf("%s/blog/%s/", siteBaseURL, slug), inReplyTo)
-
-	fmt.Printf("published %q\n  slug: %s\n  file: %s\n  date: %s\n", title, slug, publishedPath, date)
+	fmt.Printf("published %q\n  slug: %s\n  file: %s\n  date: %s\n", title, slug, published_path, date)
 	return nil
 }
 
-func removeOriginalDraft(draftPath, publishedPath string) error {
-	if draftPath == publishedPath {
+func remove_original_draft(draft_path, published_path string) error {
+	if draft_path == published_path {
 		return nil
 	}
-	if err := os.Remove(draftPath); err != nil {
-		return fmt.Errorf("wrote %s, but removing the old file %s failed: %w", publishedPath, draftPath, err)
+	if err := os.Remove(draft_path); err != nil {
+		return fmt.Errorf("wrote %s, but removing the old file %s failed: %w", published_path, draft_path, err)
 	}
 	return nil
 }
 
-func buildNoteFrontmatter(id int, published time.Time, level, body, sourceURL, mentionType string, tags []string) string {
+func build_note_frontmatter(id int, published time.Time, level, body, source_url, entry_kind string, tags []string) string {
 	var frontmatter strings.Builder
 	frontmatter.WriteString("---\n")
 	fmt.Fprintf(&frontmatter, "id: %d\n", id)
 	fmt.Fprintf(&frontmatter, "slug: %d\n", id)
-	fmt.Fprintf(&frontmatter, "title: '%s'\n", yamlSingleQuoteEscape(deriveTitle(body)))
-	fmt.Fprintf(&frontmatter, "date: '%s'\n", published.Format(frontmatterDateLayout))
+	fmt.Fprintf(&frontmatter, "title: '%s'\n", yaml_single_quote_escape(derive_title(body)))
+	fmt.Fprintf(&frontmatter, "date: '%s'\n", published.Format(frontmatter_date_layout))
 	fmt.Fprintf(&frontmatter, "lvl: %s\n", level)
 	frontmatter.WriteString("classification: NOTE\n")
-	if sourceURL != "" {
-		fmt.Fprintf(&frontmatter, "source_url: '%s'\n", yamlSingleQuoteEscape(sourceURL))
-		fmt.Fprintf(&frontmatter, "mention_type: %s\n", mentionType)
+	if source_url != "" {
+		fmt.Fprintf(&frontmatter, "source_url: '%s'\n", yaml_single_quote_escape(source_url))
+		fmt.Fprintf(&frontmatter, "entry_kind: %s\n", entry_kind)
 	}
-	writeTags(&frontmatter, tags)
+	write_tags(&frontmatter, tags)
 	frontmatter.WriteString("---\n\n")
 	return frontmatter.String()
 }
 
-func buildFrontmatter(title, slug, date, summary, inReplyTo string, tags []string) string {
+func build_frontmatter(title, slug, date, summary string, tags []string) string {
 	var frontmatter strings.Builder
 	frontmatter.WriteString("---\n")
-	fmt.Fprintf(&frontmatter, "title: '%s'\n", yamlSingleQuoteEscape(title))
+	fmt.Fprintf(&frontmatter, "title: '%s'\n", yaml_single_quote_escape(title))
 	fmt.Fprintf(&frontmatter, "date: '%s'\n", date)
 	fmt.Fprintf(&frontmatter, "slug: %s\n", slug)
-	fmt.Fprintf(&frontmatter, "summary: '%s'\n", yamlSingleQuoteEscape(summary))
-	if inReplyTo != "" {
-		fmt.Fprintf(&frontmatter, "in_reply_to: '%s'\n", yamlSingleQuoteEscape(inReplyTo))
-	}
-	writeTags(&frontmatter, tags)
+	fmt.Fprintf(&frontmatter, "summary: '%s'\n", yaml_single_quote_escape(summary))
+	write_tags(&frontmatter, tags)
 	frontmatter.WriteString("---\n\n")
 	return frontmatter.String()
 }
 
 // two-space indent matches what prettier produces when content files are edited by hand
-func writeTags(frontmatter *strings.Builder, tags []string) {
+func write_tags(frontmatter *strings.Builder, tags []string) {
 	frontmatter.WriteString("tags:\n")
 	for _, tag := range tags {
 		fmt.Fprintf(frontmatter, "  - %s\n", tag)
 	}
 }
 
-func mentionTypeFor(body, sourceURL string) string {
-	if sourceURL == "" {
-		return ""
-	}
-	if hasOwnCommentary(body) {
-		return "reply"
-	}
-	return "repost"
-}
-
-func hasOwnCommentary(body string) bool {
+func suggest_kind(body string) string {
 	for _, line := range strings.Split(body, "\n") {
-		trimmedLine := strings.TrimSpace(line)
-		if trimmedLine != "" && !strings.HasPrefix(trimmedLine, ">") {
-			return true
+		if strings.HasPrefix(strings.TrimSpace(line), ">") {
+			return "quote"
 		}
 	}
-	return false
+	return "reply"
 }
 
-func composeInEditor(scratchPattern string) (string, error) {
-	scratchFile, err := os.CreateTemp("/tmp", scratchPattern)
+func compose_in_editor(scratch_pattern string) (string, error) {
+	scratch_file, err := os.CreateTemp("/tmp", scratch_pattern)
 	if err != nil {
 		return "", fmt.Errorf("creating scratch file: %w", err)
 	}
-	scratchPath := scratchFile.Name()
-	defer os.Remove(scratchPath)
-	scratchFile.Close()
+	scratch_path := scratch_file.Name()
+	defer os.Remove(scratch_path)
+	scratch_file.Close()
 
 	editor := os.Getenv("EDITOR")
 	if editor == "" {
-		editor = defaultEditor
+		editor = default_editor
 	}
 
-	command := exec.Command(editor, scratchPath)
+	command := exec.Command(editor, scratch_path)
 	command.Stdin = os.Stdin
 	command.Stdout = os.Stdout
 	command.Stderr = os.Stderr
@@ -268,90 +257,111 @@ func composeInEditor(scratchPattern string) (string, error) {
 		return "", fmt.Errorf("running editor: %w", err)
 	}
 
-	content, err := os.ReadFile(scratchPath)
+	content, err := os.ReadFile(scratch_path)
 	if err != nil {
 		return "", fmt.Errorf("reading scratch file: %w", err)
 	}
 	return string(content), nil
 }
 
-func pickLevel() string {
+func pick_level() string {
 	fmt.Println("lvl:")
-	for index, level := range allowedLevels {
+	for index, level := range allowed_levels {
 		fmt.Printf("  %d) %s\n", index+1, level)
 	}
 
 	choice := prompt("choice [default: note]: ")
 	if choice == "" {
-		return defaultLevel
+		return default_level
 	}
-	if number, err := strconv.Atoi(choice); err == nil && number >= 1 && number <= len(allowedLevels) {
-		return allowedLevels[number-1]
+	if number, err := strconv.Atoi(choice); err == nil && number >= 1 && number <= len(allowed_levels) {
+		return allowed_levels[number-1]
 	}
-	if slices.Contains(allowedLevels, choice) {
+	if slices.Contains(allowed_levels, choice) {
 		return choice
 	}
 
 	fmt.Println("not recognized, defaulting to note")
-	return defaultLevel
+	return default_level
 }
 
-func nextNoteID() (int, error) {
-	entries, err := os.ReadDir(notesContentDir)
+func pick_kind(default_kind string) string {
+	fmt.Println("kind:")
+	for index, kind := range allowed_kinds {
+		fmt.Printf("  %d) %s\n", index+1, kind)
+	}
+
+	choice := prompt(fmt.Sprintf("choice [default: %s]: ", default_kind))
+	if choice == "" {
+		return default_kind
+	}
+	if number, err := strconv.Atoi(choice); err == nil && number >= 1 && number <= len(allowed_kinds) {
+		return allowed_kinds[number-1]
+	}
+	if slices.Contains(allowed_kinds, choice) {
+		return choice
+	}
+
+	fmt.Printf("not recognized, defaulting to %s\n", default_kind)
+	return default_kind
+}
+
+func next_note_id() (int, error) {
+	entries, err := os.ReadDir(notes_content_dir)
 	if os.IsNotExist(err) {
 		return 1, nil
 	}
 	if err != nil {
-		return 0, fmt.Errorf("reading %s: %w", notesContentDir, err)
+		return 0, fmt.Errorf("reading %s: %w", notes_content_dir, err)
 	}
 
-	highestID := 0
+	highest_id := 0
 	for _, entry := range entries {
 		id, err := strconv.Atoi(strings.TrimSuffix(entry.Name(), ".md"))
 		if entry.IsDir() || err != nil {
 			continue
 		}
-		highestID = max(highestID, id)
+		highest_id = max(highest_id, id)
 	}
-	return highestID + 1, nil
+	return highest_id + 1, nil
 }
 
-func stripBlockquoteMarkers(text string) string {
+func strip_blockquote_markers(text string) string {
 	lines := strings.Split(text, "\n")
-	cleanedLines := make([]string, 0, len(lines))
+	cleaned_lines := make([]string, 0, len(lines))
 	for _, line := range lines {
-		cleanedLine := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), ">"))
-		cleanedLines = append(cleanedLines, cleanedLine)
+		cleaned_line := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), ">"))
+		cleaned_lines = append(cleaned_lines, cleaned_line)
 	}
-	return strings.Join(cleanedLines, " ")
+	return strings.Join(cleaned_lines, " ")
 }
 
-func deriveTitle(body string) string {
-	const maxRunes = 60
+func derive_title(body string) string {
+	const max_runes = 60
 
-	collapsedText := whitespaceRun.ReplaceAllString(strings.TrimSpace(stripBlockquoteMarkers(body)), " ")
-	runes := []rune(collapsedText)
-	if len(runes) <= maxRunes {
-		return collapsedText
+	collapsed_text := whitespace_run.ReplaceAllString(strings.TrimSpace(strip_blockquote_markers(body)), " ")
+	runes := []rune(collapsed_text)
+	if len(runes) <= max_runes {
+		return collapsed_text
 	}
 
-	truncated := string(runes[:maxRunes])
-	if lastSpace := strings.LastIndex(truncated, " "); lastSpace > 0 {
-		truncated = truncated[:lastSpace]
+	truncated := string(runes[:max_runes])
+	if last_space := strings.LastIndex(truncated, " "); last_space > 0 {
+		truncated = truncated[:last_space]
 	}
 	return truncated + "…"
 }
 
 func slugify(title string) string {
 	lowercased := strings.ToLower(title)
-	alphanumericOnly := nonAlphanumericOrSpace.ReplaceAllString(lowercased, "")
-	dashed := whitespaceRun.ReplaceAllString(alphanumericOnly, "-")
-	return strings.Trim(dashRun.ReplaceAllString(dashed, "-"), "-")
+	alphanumeric_only := non_alphanumeric_or_space.ReplaceAllString(lowercased, "")
+	dashed := whitespace_run.ReplaceAllString(alphanumeric_only, "-")
+	return strings.Trim(dash_run.ReplaceAllString(dashed, "-"), "-")
 }
 
-func runHugoBuild() error {
+func run_hugo_build() error {
 	command := exec.Command("hugo", "build")
-	command.Dir = repoRoot
+	command.Dir = repo_root
 	output, err := command.CombinedOutput()
 	fmt.Print(string(output))
 	if err != nil {
@@ -360,22 +370,22 @@ func runHugoBuild() error {
 	return nil
 }
 
-func sendWebmentionOrWarn(sourceURL, targetURL string) {
-	if targetURL == "" {
+func send_webmention_or_warn(source_url, target_url string) {
+	if target_url == "" {
 		return
 	}
-	if err := sendWebmention(sourceURL, targetURL); err != nil {
+	if err := send_webmention(source_url, target_url); err != nil {
 		fmt.Fprintln(os.Stderr, "webmention warning:", err)
 	}
 }
 
-func sendWebmention(sourceURL, targetURL string) error {
-	endpoint, err := discoverWebmentionEndpoint(targetURL)
+func send_webmention(source_url, target_url string) error {
+	endpoint, err := discover_webmention_endpoint(target_url)
 	if err != nil {
 		return err
 	}
 
-	response, err := httpClient.PostForm(endpoint, url.Values{"source": {sourceURL}, "target": {targetURL}})
+	response, err := http_client.PostForm(endpoint, url.Values{"source": {source_url}, "target": {target_url}})
 	if err != nil {
 		return fmt.Errorf("posting to %s: %w", endpoint, err)
 	}
@@ -387,37 +397,37 @@ func sendWebmention(sourceURL, targetURL string) error {
 	return nil
 }
 
-func discoverWebmentionEndpoint(targetURL string) (string, error) {
-	response, err := httpClient.Get(targetURL)
+func discover_webmention_endpoint(target_url string) (string, error) {
+	response, err := http_client.Get(target_url)
 	if err != nil {
 		return "", fmt.Errorf("fetching target: %w", err)
 	}
 	defer response.Body.Close()
 
-	linkHeaders := strings.Join(response.Header.Values("Link"), ", ")
-	if match := webmentionLinkHeader.FindStringSubmatch(linkHeaders); match != nil {
-		return resolveURL(targetURL, match[1])
+	link_headers := strings.Join(response.Header.Values("Link"), ", ")
+	if match := webmention_link_header.FindStringSubmatch(link_headers); match != nil {
+		return resolve_url(target_url, match[1])
 	}
 
-	body, err := io.ReadAll(io.LimitReader(response.Body, maxDiscoveryBodyBytes))
+	body, err := io.ReadAll(io.LimitReader(response.Body, max_discovery_body_bytes))
 	if err != nil {
 		return "", fmt.Errorf("reading target body: %w", err)
 	}
 
-	match := webmentionLinkTag.FindStringSubmatch(string(body))
+	match := webmention_link_tag.FindStringSubmatch(string(body))
 	if match == nil {
-		return "", fmt.Errorf("no webmention endpoint advertised by %s", targetURL)
+		return "", fmt.Errorf("no webmention endpoint advertised by %s", target_url)
 	}
 
 	endpoint := match[1]
 	if endpoint == "" {
 		endpoint = match[2]
 	}
-	return resolveURL(targetURL, endpoint)
+	return resolve_url(target_url, endpoint)
 }
 
-func resolveURL(baseURL, reference string) (string, error) {
-	base, err := url.Parse(baseURL)
+func resolve_url(base_url, reference string) (string, error) {
+	base, err := url.Parse(base_url)
 	if err != nil {
 		return "", err
 	}
@@ -428,19 +438,19 @@ func resolveURL(baseURL, reference string) (string, error) {
 	return resolved.String(), nil
 }
 
-func yamlSingleQuoteEscape(value string) string {
+func yaml_single_quote_escape(value string) string {
 	return strings.ReplaceAll(value, "'", "''")
 }
 
 func prompt(label string) string {
 	fmt.Print(label)
-	standardInput.Scan()
-	return strings.TrimSpace(standardInput.Text())
+	standard_input.Scan()
+	return strings.TrimSpace(standard_input.Text())
 }
 
-func splitTags(rawTags string) []string {
+func split_tags(raw_tags string) []string {
 	tags := []string{}
-	for _, part := range strings.Split(rawTags, ",") {
+	for _, part := range strings.Split(raw_tags, ",") {
 		tag := strings.TrimSpace(part)
 		if tag == "" {
 			continue
@@ -450,15 +460,15 @@ func splitTags(rawTags string) []string {
 	return tags
 }
 
-func fileExists(path string) bool {
+func file_exists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
 }
 
-func writeAtomic(path, content string) error {
-	temporaryPath := path + ".tmp"
-	if err := os.WriteFile(temporaryPath, []byte(content), 0644); err != nil {
+func write_atomic(path, content string) error {
+	temporary_path := path + ".tmp"
+	if err := os.WriteFile(temporary_path, []byte(content), 0644); err != nil {
 		return err
 	}
-	return os.Rename(temporaryPath, path)
+	return os.Rename(temporary_path, path)
 }
