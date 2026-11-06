@@ -24,7 +24,11 @@ const (
 	site_base_url              = "https://cheztervargas.com"
 	default_editor             = "hx"
 	default_level              = "note"
+	default_note_emoji         = "📝"
 	frontmatter_date_layout    = "2006-01-02T15:04:05-07:00"
+	note_id_layout             = "20060102150405"
+	note_day_layout            = "20060102"
+	note_title_date_layout     = "02 January 2006"
 	webmention_request_timeout = 15 * time.Second
 	max_discovery_body_bytes   = 1 << 20
 )
@@ -32,8 +36,15 @@ const (
 // each level needs a matching .entry-row .lvl[data-lvl="..."] rule in styles.css
 var allowed_levels = []string{"info", "warn", "note"}
 
-// each kind needs a matching entry under params.note_kinds in hugo.toml
+// each kind needs a matching entry under params.note_kinds in hugo.toml and in kind_emojis
 var allowed_kinds = []string{"reply", "like", "bookmark", "quote"}
+
+var kind_emojis = map[string]string{
+	"reply":    "↩️",
+	"like":     "❤️",
+	"bookmark": "🔖",
+	"quote":    "💬",
+}
 
 var err_usage = errors.New("usage")
 
@@ -42,7 +53,9 @@ var (
 	whitespace_run            = regexp.MustCompile(`\s+`)
 	dash_run                  = regexp.MustCompile(`-+`)
 	webmention_link_header    = regexp.MustCompile(`<([^>]+)>;\s*rel="?webmention"?`)
-	webmention_link_tag       = regexp.MustCompile(`<link[^>]+rel=["']webmention["'][^>]+href=["']([^"']+)["']|<link[^>]+href=["']([^"']+)["'][^>]+rel=["']webmention["']`)
+	html_link_or_anchor       = regexp.MustCompile(`(?i)<(?:link|a)\s[^>]*>`)
+	rel_attribute             = regexp.MustCompile(`(?i)\srel=["']([^"']*)["']`)
+	href_attribute            = regexp.MustCompile(`(?i)\shref=["']([^"']*)["']`)
 )
 
 var (
@@ -105,12 +118,17 @@ func run_note() error {
 		entry_kind = pick_kind(suggest_kind(body))
 	}
 
-	id, err := next_note_id()
+	published := time.Now()
+	id, err := new_note_id(published)
+	if err != nil {
+		return err
+	}
+	title, err := build_note_title(published, entry_kind)
 	if err != nil {
 		return err
 	}
 
-	frontmatter := build_note_frontmatter(id, time.Now(), level, body, source_url, entry_kind, tags)
+	frontmatter := build_note_frontmatter(id, published, title, level, source_url, entry_kind, tags)
 	note_path := filepath.Join(notes_content_dir, fmt.Sprintf("%d.md", id))
 	if err := write_atomic(note_path, frontmatter+body+"\n"); err != nil {
 		return fmt.Errorf("writing %s: %w", note_path, err)
@@ -122,7 +140,7 @@ func run_note() error {
 
 	send_webmention_or_warn(fmt.Sprintf("%s/notes/%d/", site_base_url, id), source_url)
 
-	fmt.Printf("note published\n  id: %d\n  lvl: %s\n  permalink: /notes/%d/\n", id, level, id)
+	fmt.Printf("note published\n  id: %d\n  title: %s\n  lvl: %s\n  permalink: /notes/%d/\n", id, title, level, id)
 	if source_url != "" {
 		fmt.Printf("  source: %s (%s)\n", source_url, entry_kind)
 	}
@@ -188,12 +206,12 @@ func remove_original_draft(draft_path, published_path string) error {
 	return nil
 }
 
-func build_note_frontmatter(id int, published time.Time, level, body, source_url, entry_kind string, tags []string) string {
+func build_note_frontmatter(id int, published time.Time, title, level, source_url, entry_kind string, tags []string) string {
 	var frontmatter strings.Builder
 	frontmatter.WriteString("---\n")
 	fmt.Fprintf(&frontmatter, "id: %d\n", id)
 	fmt.Fprintf(&frontmatter, "slug: %d\n", id)
-	fmt.Fprintf(&frontmatter, "title: '%s'\n", yaml_single_quote_escape(derive_title(body)))
+	fmt.Fprintf(&frontmatter, "title: '%s'\n", yaml_single_quote_escape(title))
 	fmt.Fprintf(&frontmatter, "date: '%s'\n", published.Format(frontmatter_date_layout))
 	fmt.Fprintf(&frontmatter, "lvl: %s\n", level)
 	frontmatter.WriteString("classification: NOTE\n")
@@ -306,50 +324,47 @@ func pick_kind(default_kind string) string {
 	return default_kind
 }
 
-func next_note_id() (int, error) {
+func new_note_id(published time.Time) (int, error) {
+	id, err := strconv.Atoi(published.Format(note_id_layout))
+	if err != nil {
+		return 0, fmt.Errorf("building note id: %w", err)
+	}
+	for file_exists(filepath.Join(notes_content_dir, fmt.Sprintf("%d.md", id))) {
+		id++
+	}
+	return id, nil
+}
+
+func count_notes_on_day(published time.Time) (int, error) {
 	entries, err := os.ReadDir(notes_content_dir)
 	if os.IsNotExist(err) {
-		return 1, nil
+		return 0, nil
 	}
 	if err != nil {
 		return 0, fmt.Errorf("reading %s: %w", notes_content_dir, err)
 	}
 
-	highest_id := 0
+	day_prefix := published.Format(note_day_layout)
+	notes_on_day := 0
 	for _, entry := range entries {
-		id, err := strconv.Atoi(strings.TrimSuffix(entry.Name(), ".md"))
-		if entry.IsDir() || err != nil {
-			continue
+		if strings.HasPrefix(entry.Name(), day_prefix) && strings.HasSuffix(entry.Name(), ".md") {
+			notes_on_day++
 		}
-		highest_id = max(highest_id, id)
 	}
-	return highest_id + 1, nil
+	return notes_on_day, nil
 }
 
-func strip_blockquote_markers(text string) string {
-	lines := strings.Split(text, "\n")
-	cleaned_lines := make([]string, 0, len(lines))
-	for _, line := range lines {
-		cleaned_line := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), ">"))
-		cleaned_lines = append(cleaned_lines, cleaned_line)
-	}
-	return strings.Join(cleaned_lines, " ")
-}
-
-func derive_title(body string) string {
-	const max_runes = 60
-
-	collapsed_text := whitespace_run.ReplaceAllString(strings.TrimSpace(strip_blockquote_markers(body)), " ")
-	runes := []rune(collapsed_text)
-	if len(runes) <= max_runes {
-		return collapsed_text
+func build_note_title(published time.Time, entry_kind string) (string, error) {
+	notes_on_day, err := count_notes_on_day(published)
+	if err != nil {
+		return "", err
 	}
 
-	truncated := string(runes[:max_runes])
-	if last_space := strings.LastIndex(truncated, " "); last_space > 0 {
-		truncated = truncated[:last_space]
+	emoji := default_note_emoji
+	if kind_emoji, found := kind_emojis[entry_kind]; found {
+		emoji = kind_emoji
 	}
-	return truncated + "…"
+	return fmt.Sprintf("%s %s // Entry %02d", emoji, published.Format(note_title_date_layout), notes_on_day+1), nil
 }
 
 func slugify(title string) string {
@@ -394,6 +409,7 @@ func send_webmention(source_url, target_url string) error {
 	if response.StatusCode >= 400 {
 		return fmt.Errorf("webmention endpoint %s returned %d", endpoint, response.StatusCode)
 	}
+	fmt.Printf("  webmention sent to %s (%d)\n", endpoint, response.StatusCode)
 	return nil
 }
 
@@ -414,16 +430,25 @@ func discover_webmention_endpoint(target_url string) (string, error) {
 		return "", fmt.Errorf("reading target body: %w", err)
 	}
 
-	match := webmention_link_tag.FindStringSubmatch(string(body))
-	if match == nil {
+	endpoint, found := find_endpoint_in_html(string(body))
+	if !found {
 		return "", fmt.Errorf("no webmention endpoint advertised by %s", target_url)
 	}
 
-	endpoint := match[1]
-	if endpoint == "" {
-		endpoint = match[2]
-	}
 	return resolve_url(target_url, endpoint)
+}
+
+func find_endpoint_in_html(body string) (string, bool) {
+	for _, tag := range html_link_or_anchor.FindAllString(body, -1) {
+		rel := rel_attribute.FindStringSubmatch(tag)
+		if rel == nil || !slices.Contains(strings.Fields(strings.ToLower(rel[1])), "webmention") {
+			continue
+		}
+		if href := href_attribute.FindStringSubmatch(tag); href != nil {
+			return href[1], true
+		}
+	}
+	return "", false
 }
 
 func resolve_url(base_url, reference string) (string, error) {

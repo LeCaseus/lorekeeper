@@ -16,6 +16,8 @@
 #include <sstream>
 #include <string>
 #include <sys/socket.h>
+#include <unordered_map>
+#include <unordered_set>
 
 using json = nlohmann::json;
 
@@ -746,6 +748,72 @@ std::string classify_mention_relationship_type(const std::string &source_page_ht
   return "mention";
 }
 
+void append_utf8(std::string &output_text, uint32_t code_point) {
+  if (code_point < 0x80) {
+    output_text += static_cast<char>(code_point);
+    return;
+  }
+  if (code_point < 0x800) {
+    output_text += static_cast<char>(0xC0 | (code_point >> 6));
+    output_text += static_cast<char>(0x80 | (code_point & 0x3F));
+    return;
+  }
+  if (code_point < 0x10000) {
+    output_text += static_cast<char>(0xE0 | (code_point >> 12));
+    output_text += static_cast<char>(0x80 | ((code_point >> 6) & 0x3F));
+    output_text += static_cast<char>(0x80 | (code_point & 0x3F));
+    return;
+  }
+  output_text += static_cast<char>(0xF0 | (code_point >> 18));
+  output_text += static_cast<char>(0x80 | ((code_point >> 12) & 0x3F));
+  output_text += static_cast<char>(0x80 | ((code_point >> 6) & 0x3F));
+  output_text += static_cast<char>(0x80 | (code_point & 0x3F));
+}
+
+std::string decode_html_entities(const std::string &input_text) {
+  static const std::unordered_map<std::string, std::string> named_entities = {
+    {"amp", "&"}, {"lt", "<"}, {"gt", ">"}, {"quot", "\""}, {"apos", "'"}, {"nbsp", " "},
+    {"lsquo", "\xE2\x80\x98"}, {"rsquo", "\xE2\x80\x99"}, {"ldquo", "\xE2\x80\x9C"},
+    {"rdquo", "\xE2\x80\x9D"}, {"ndash", "\xE2\x80\x93"}, {"mdash", "\xE2\x80\x94"},
+    {"hellip", "\xE2\x80\xA6"}};
+
+  std::string decoded_text;
+  decoded_text.reserve(input_text.size());
+  size_t position = 0;
+  while (position < input_text.size()) {
+    size_t semicolon_position = input_text.find(';', position);
+    if (input_text[position] != '&' || semicolon_position == std::string::npos || semicolon_position - position > 10) {
+      decoded_text += input_text[position++];
+      continue;
+    }
+
+    std::string entity_name = input_text.substr(position + 1, semicolon_position - position - 1);
+
+    if (!entity_name.empty() && entity_name[0] == '#') {
+      bool is_hex = entity_name.size() > 1 && (entity_name[1] == 'x' || entity_name[1] == 'X');
+      std::string digits = entity_name.substr(is_hex ? 2 : 1);
+      char *parse_end = nullptr;
+      unsigned long code_point = std::strtoul(digits.c_str(), &parse_end, is_hex ? 16 : 10);
+      if (!digits.empty() && *parse_end == '\0' && code_point > 0 && code_point <= 0x10FFFF &&
+          (code_point < 0xD800 || code_point > 0xDFFF)) {
+        append_utf8(decoded_text, static_cast<uint32_t>(code_point));
+        position = semicolon_position + 1;
+        continue;
+      }
+    }
+
+    auto named_match = named_entities.find(entity_name);
+    if (named_match != named_entities.end()) {
+      decoded_text += named_match->second;
+      position = semicolon_position + 1;
+      continue;
+    }
+
+    decoded_text += input_text[position++];
+  }
+  return decoded_text;
+}
+
 struct MentionAuthor {
   std::string display_name;
   std::string profile_url;
@@ -785,26 +853,59 @@ MentionAuthor extract_author_hcard(const std::string &source_page_html) {
     author.display_name = trim_whitespace(first_capture_or_empty(search_window, name_tag_pattern));
     author.profile_url = first_capture_or_empty(search_window, url_tag_pattern);
   }
+  author.display_name = decode_html_entities(author.display_name);
   author.photo_url = first_capture_or_empty(search_window, photo_tag_pattern);
   return author;
+}
+
+bool is_block_tag(const std::string &tag_name) {
+  static const std::unordered_set<std::string> block_tags = {
+    "p", "br", "div", "li", "ul", "ol", "blockquote", "pre", "hr", "h1", "h2", "h3", "h4", "h5", "h6"};
+  return block_tags.count(tag_name) > 0;
 }
 
 std::string strip_html_tags(const std::string &html) {
   std::string plain_text;
   plain_text.reserve(html.size());
-  bool inside_tag = false;
-  for (char character : html) {
-    if (character == '<') {
-      inside_tag = true;
+  size_t position = 0;
+  while (position < html.size()) {
+    if (html[position] != '<') {
+      plain_text += html[position++];
       continue;
     }
-    if (character == '>') {
-      inside_tag = false;
-      continue;
-    }
-    if (!inside_tag) plain_text += character;
+
+    size_t tag_end = html.find('>', position);
+    if (tag_end == std::string::npos) break;
+
+    size_t name_start = html[position + 1] == '/' ? position + 2 : position + 1;
+    size_t name_end = std::min(html.find_first_of(" \t\r\n/>", name_start), tag_end);
+    std::string tag_name = html.substr(name_start, name_end - name_start);
+    std::transform(tag_name.begin(), tag_name.end(), tag_name.begin(),
+                   [](unsigned char character) { return std::tolower(character); });
+    if (is_block_tag(tag_name)) plain_text += ' ';
+
+    position = tag_end + 1;
   }
   return plain_text;
+}
+
+size_t find_element_end(const std::string &html, size_t content_start, const std::string &tag_name) {
+  const std::string open_marker = "<" + tag_name;
+  const std::string close_marker = "</" + tag_name;
+  int nesting_depth = 1;
+  size_t position = content_start;
+  while (true) {
+    size_t next_open = html.find(open_marker, position);
+    size_t next_close = html.find(close_marker, position);
+    if (next_close == std::string::npos) return std::string::npos;
+    if (next_open != std::string::npos && next_open < next_close) {
+      nesting_depth++;
+      position = next_open + open_marker.size();
+      continue;
+    }
+    if (--nesting_depth == 0) return next_close;
+    position = next_close + close_marker.size();
+  }
 }
 
 std::string extract_content_excerpt(const std::string &source_page_html) {
@@ -816,18 +917,28 @@ std::string extract_content_excerpt(const std::string &source_page_html) {
   std::smatch econtent_marker_match;
   if (!std::regex_search(source_page_html, econtent_marker_match, econtent_marker_pattern)) return "";
 
+  size_t opening_tag_start = source_page_html.rfind('<', econtent_marker_match.position(0));
   size_t content_tag_end = source_page_html.find('>', econtent_marker_match.position(0));
-  if (content_tag_end == std::string::npos) return "";
+  if (opening_tag_start == std::string::npos || content_tag_end == std::string::npos) return "";
+
+  size_t tag_name_end = source_page_html.find_first_of(" \t\r\n>", opening_tag_start + 1);
+  std::string tag_name = source_page_html.substr(opening_tag_start + 1, tag_name_end - opening_tag_start - 1);
 
   size_t excerpt_start = content_tag_end + 1;
-  size_t excerpt_end = std::min(source_page_html.size(), excerpt_start + excerpt_search_length);
+  size_t element_end = find_element_end(source_page_html, excerpt_start, tag_name);
+  size_t excerpt_end = std::min(element_end == std::string::npos ? source_page_html.size() : element_end,
+                                excerpt_start + excerpt_search_length);
+
   std::string excerpt_text =
-    trim_whitespace(strip_html_tags(source_page_html.substr(excerpt_start, excerpt_end - excerpt_start)));
-  excerpt_text = std::regex_replace(excerpt_text, whitespace_run_pattern, " ");
+    decode_html_entities(strip_html_tags(source_page_html.substr(excerpt_start, excerpt_end - excerpt_start)));
+  excerpt_text = trim_whitespace(std::regex_replace(excerpt_text, whitespace_run_pattern, " "));
   if (excerpt_text.size() <= max_excerpt_chars) return excerpt_text;
 
   size_t cut_position = excerpt_text.rfind(' ', max_excerpt_chars);
-  if (cut_position == std::string::npos || cut_position == 0) cut_position = max_excerpt_chars;
+  if (cut_position == std::string::npos || cut_position == 0) {
+    cut_position = max_excerpt_chars;
+    while (cut_position > 0 && (static_cast<unsigned char>(excerpt_text[cut_position]) & 0xC0) == 0x80) --cut_position;
+  }
   return excerpt_text.substr(0, cut_position) + "…";
 }
 
