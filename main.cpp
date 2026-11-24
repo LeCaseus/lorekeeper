@@ -428,10 +428,11 @@ int count_approved_likes_for_post(const std::string &post_slug) {
 
 int count_reactions_for_post(sqlite3 *database_handle, const std::string &post_slug) {
   SqliteStatement statement(database_handle, "SELECT COUNT(*) FROM reaction_log WHERE slug = ?");
-  if (!statement.is_prepared()) return author_reaction_count;
-
-  statement.bind_text(1, post_slug);
-  int visitor_reaction_count = statement.step_row() ? statement.column_int(0) : 0;
+  int visitor_reaction_count = 0;
+  if (statement.is_prepared()) {
+    statement.bind_text(1, post_slug);
+    visitor_reaction_count = statement.step_row() ? statement.column_int(0) : 0;
+  }
   return visitor_reaction_count + author_reaction_count + count_approved_likes_for_post(post_slug);
 }
 
@@ -531,7 +532,7 @@ sqlite3_int64 insert_message(sqlite3 *database_handle, const json &submitted_mes
 
   statement.bind_optional_text(1, trim_whitespace(get_string_field(submitted_message, "name")));
   statement.bind_optional_text(2, trim_whitespace(get_string_field(submitted_message, "website")));
-  statement.bind_optional_text(3, trim_whitespace(get_string_field(submitted_message, "email")));
+  statement.bind_optional_text(3, "");
   statement.bind_text(4, get_string_field(submitted_message, "message"));
   statement.bind_text(5, visitor_ip_hash);
   statement.bind_text(6, page);
@@ -952,7 +953,11 @@ void upsert_webmention_record(sqlite3 *database_handle, const std::string &sourc
                             "type = excluded.type, author_name = excluded.author_name, "
                             "author_url = excluded.author_url, author_photo = excluded.author_photo, "
                             "content = excluded.content, "
-                            "status = 'pending', created_at = datetime('now')");
+                            "status = CASE WHEN webmention_log.type = excluded.type "
+                            "AND webmention_log.author_name IS excluded.author_name "
+                            "AND webmention_log.author_url IS excluded.author_url "
+                            "AND webmention_log.content IS excluded.content "
+                            "THEN webmention_log.status ELSE 'pending' END, created_at = datetime('now')");
   if (!statement.is_prepared()) return;
 
   statement.bind_text(1, source_url);

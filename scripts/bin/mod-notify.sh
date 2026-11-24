@@ -2,7 +2,7 @@
 # mod-notify: check both moderation queues, send one notification when something new is pending
 set -euo pipefail
 
-env_file="${MOD_ENV:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../mod.env}"
+env_file="${MOD_ENV:-$HOME/.mod.env}"
 if [ -f "$env_file" ]; then set -a; . "$env_file"; set +a; fi
 
 base="${LOREKEEPER_URL:-http://127.0.0.1:3050}"
