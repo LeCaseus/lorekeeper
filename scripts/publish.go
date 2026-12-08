@@ -29,6 +29,7 @@ const (
 	note_id_layout             = "20060102150405"
 	note_day_layout            = "20060102"
 	note_title_date_layout     = "02 January 2006"
+	webmention_user_agent      = "lorementions/1.0"
 	webmention_request_timeout = 15 * time.Second
 	max_discovery_body_bytes   = 1 << 20
 )
@@ -208,40 +209,40 @@ func remove_original_draft(draft_path, published_path string) error {
 
 func build_note_frontmatter(id int, published time.Time, title, level, source_url, entry_kind string, tags []string) string {
 	var frontmatter strings.Builder
-	frontmatter.WriteString("---\n")
-	fmt.Fprintf(&frontmatter, "id: %d\n", id)
-	fmt.Fprintf(&frontmatter, "slug: %d\n", id)
-	fmt.Fprintf(&frontmatter, "title: '%s'\n", yaml_single_quote_escape(title))
-	fmt.Fprintf(&frontmatter, "date: '%s'\n", published.Format(frontmatter_date_layout))
-	fmt.Fprintf(&frontmatter, "lvl: %s\n", level)
-	frontmatter.WriteString("classification: NOTE\n")
+	frontmatter.WriteString("+++\n")
+	fmt.Fprintf(&frontmatter, "id = %d\n", id)
+	fmt.Fprintf(&frontmatter, "slug = %d\n", id)
+	fmt.Fprintf(&frontmatter, "title = %s\n", strconv.Quote(title))
+	fmt.Fprintf(&frontmatter, "date = %s\n", published.Format(frontmatter_date_layout))
+	fmt.Fprintf(&frontmatter, "lvl = %s\n", strconv.Quote(level))
+	frontmatter.WriteString("classification = \"NOTE\"\n")
 	if source_url != "" {
-		fmt.Fprintf(&frontmatter, "source_url: '%s'\n", yaml_single_quote_escape(source_url))
-		fmt.Fprintf(&frontmatter, "entry_kind: %s\n", entry_kind)
+		fmt.Fprintf(&frontmatter, "source_url = %s\n", strconv.Quote(source_url))
+		fmt.Fprintf(&frontmatter, "entry_kind = %s\n", strconv.Quote(entry_kind))
 	}
 	write_tags(&frontmatter, tags)
-	frontmatter.WriteString("---\n\n")
+	frontmatter.WriteString("+++\n\n")
 	return frontmatter.String()
 }
 
 func build_frontmatter(title, slug, date, summary string, tags []string) string {
 	var frontmatter strings.Builder
-	frontmatter.WriteString("---\n")
-	fmt.Fprintf(&frontmatter, "title: '%s'\n", yaml_single_quote_escape(title))
-	fmt.Fprintf(&frontmatter, "date: '%s'\n", date)
-	fmt.Fprintf(&frontmatter, "slug: %s\n", slug)
-	fmt.Fprintf(&frontmatter, "summary: '%s'\n", yaml_single_quote_escape(summary))
+	frontmatter.WriteString("+++\n")
+	fmt.Fprintf(&frontmatter, "title = %s\n", strconv.Quote(title))
+	fmt.Fprintf(&frontmatter, "date = %s\n", date)
+	fmt.Fprintf(&frontmatter, "slug = %s\n", strconv.Quote(slug))
+	fmt.Fprintf(&frontmatter, "summary = %s\n", strconv.Quote(summary))
 	write_tags(&frontmatter, tags)
-	frontmatter.WriteString("---\n\n")
+	frontmatter.WriteString("+++\n\n")
 	return frontmatter.String()
 }
 
-// two-space indent matches what prettier produces when content files are edited by hand
 func write_tags(frontmatter *strings.Builder, tags []string) {
-	frontmatter.WriteString("tags:\n")
-	for _, tag := range tags {
-		fmt.Fprintf(frontmatter, "  - %s\n", tag)
+	quoted_tags := make([]string, len(tags))
+	for index, tag := range tags {
+		quoted_tags[index] = strconv.Quote(tag)
 	}
+	fmt.Fprintf(frontmatter, "tags = [%s]\n", strings.Join(quoted_tags, ", "))
 }
 
 func suggest_kind(body string) string {
@@ -414,7 +415,13 @@ func send_webmention(source_url, target_url string) error {
 }
 
 func discover_webmention_endpoint(target_url string) (string, error) {
-	response, err := http_client.Get(target_url)
+	request, err := http.NewRequest(http.MethodGet, target_url, nil)
+	if err != nil {
+		return "", fmt.Errorf("building request: %w", err)
+	}
+	request.Header.Set("User-Agent", webmention_user_agent)
+
+	response, err := http_client.Do(request)
 	if err != nil {
 		return "", fmt.Errorf("fetching target: %w", err)
 	}
@@ -461,10 +468,6 @@ func resolve_url(base_url, reference string) (string, error) {
 		return "", err
 	}
 	return resolved.String(), nil
-}
-
-func yaml_single_quote_escape(value string) string {
-	return strings.ReplaceAll(value, "'", "''")
 }
 
 func prompt(label string) string {
