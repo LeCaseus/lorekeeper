@@ -215,9 +215,10 @@ size_t find_link_to_target(const std::string &source_page_html, const std::strin
 std::string classify_mention_relationship_type(const std::string &source_page_html, size_t link_position);
 void append_utf8(std::string &output_text, uint32_t code_point);
 std::string decode_html_entities(const std::string &input_text);
-std::string first_capture_or_empty(const std::string &text, const std::regex &pattern);
 bool class_value_has_all_classes(const std::string &class_value, const std::vector<std::string> &required_classes);
-size_t find_class_attribute_with_classes(const std::string &html, const std::vector<std::string> &required_classes);
+size_t find_class_attribute_with_classes(const std::string &html, const std::vector<std::string> &required_classes, size_t search_start = 0);
+size_t find_attribute_with_tokens(const std::string &html, const std::string &attribute_name, const std::vector<std::string> &required_tokens, size_t search_start = 0);
+std::string read_class_value_of_link_tag(const std::string &source_page_html, size_t link_position);
 
 struct MentionAuthor {
   std::string display_name;
@@ -225,7 +226,24 @@ struct MentionAuthor {
   std::string photo_url;
 };
 
-MentionAuthor extract_author_hcard(const std::string &source_page_html);
+struct HtmlElement {
+  std::string tag_name;
+  std::string opening_tag;
+  std::string inner_html;
+};
+
+std::string collapse_whitespace(const std::string &text);
+std::optional<HtmlElement> read_element_at(const std::string &html, size_t position_in_opening_tag);
+std::string read_attribute_value(const std::string &opening_tag, const std::string &attribute_name);
+std::string read_property_value(const HtmlElement &element, bool is_url_property);
+std::string read_property_inside(const HtmlElement &card, const std::string &property_class, bool is_url_property);
+std::optional<size_t> find_entry_start_before(const std::string &source_page_html, size_t link_position);
+std::string make_absolute_url(const std::string &source_url, const std::string &reference);
+MentionAuthor read_author_from_card(const HtmlElement &card);
+MentionAuthor read_author_at(const std::string &source_page_html, size_t attribute_position);
+size_t find_author_element(const std::string &source_page_html, size_t search_start);
+MentionAuthor find_rel_author(const std::string &source_page_html);
+MentionAuthor extract_author(const std::string &source_page_html, size_t link_position);
 std::string strip_html_tags(const std::string &html);
 size_t find_element_end(const std::string &html, size_t content_start, const std::string &tag_name);
 std::string extract_content_excerpt(const std::string &source_page_html);
@@ -233,6 +251,7 @@ std::string extract_content_excerpt(const std::string &source_page_html);
 // ---------- webmentions: storage, handlers and routes ----------
 
 bool is_webmention_target_page(const std::string &target_url);
+std::string find_stored_source_spelling(sqlite3 *database_handle, const std::string &source_url, const std::string &target_page_url);
 bool upsert_webmention_record(sqlite3 *database_handle, const std::string &source_url, const std::string &target_url,
                             const std::string &relationship_type, const MentionAuthor &author,
                             const std::string &content_excerpt, const std::string &visitor_ip_hash);

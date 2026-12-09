@@ -714,14 +714,42 @@ size_t find_link_to_target(const std::string &source_page_html, const std::strin
   return std::min(double_quoted_position, single_quoted_position);
 }
 
-// Guesses from the 500 characters before the link, only to pre-sort the moderation queue
+// NOTE: For edge cases where a link may carry several relationship classes, the highest priority wins: reply, then repost, then like
+const std::pair<const char *, const char *> relationship_classes[] = {
+  {"u-in-reply-to", "reply"}, {"u-repost-of", "repost"}, {"u-like-of", "like"}};
+
+std::string read_class_value_of_link_tag(const std::string &source_page_html, size_t link_position) {
+  size_t tag_start_position = source_page_html.rfind('<', link_position);
+  size_t tag_end_position = source_page_html.find('>', link_position);
+  if (tag_start_position == std::string::npos || tag_end_position == std::string::npos) return "";
+
+  std::string link_tag = source_page_html.substr(tag_start_position, tag_end_position - tag_start_position);
+  const std::string attribute_name = " class=";
+  size_t attribute_position = link_tag.find(attribute_name);
+  if (attribute_position == std::string::npos) return "";
+
+  size_t quote_position = attribute_position + attribute_name.size();
+  char quote = quote_position < link_tag.size() ? link_tag[quote_position] : '\0';
+  size_t value_end = (quote == '"' || quote == '\'') ? link_tag.find(quote, quote_position + 1) : std::string::npos;
+  if (value_end == std::string::npos) return "";
+  return link_tag.substr(quote_position + 1, value_end - quote_position - 1);
+}
+
+// Reads the link's own class first. A wrapper such as <span class="u-in-reply-to"><a ...> is only caught by the
+// 500 characters before the link, which is a guess and can pick up a neighbouring link's class
+
 std::string classify_mention_relationship_type(const std::string &source_page_html, size_t link_position) {
+  std::string link_class_value = read_class_value_of_link_tag(source_page_html, link_position);
+  for (const auto &[class_name, relationship_type] : relationship_classes) {
+    if (class_value_has_all_classes(link_class_value, {class_name})) return relationship_type;
+  }
+
   size_t window_start_position = link_position > 500 ? link_position - 500 : 0;
   std::string preceding_html_window = source_page_html.substr(window_start_position, link_position - window_start_position);
 
-  if (preceding_html_window.find("u-in-reply-to") != std::string::npos) return "reply";
-  if (preceding_html_window.find("u-like-of") != std::string::npos) return "like";
-  if (preceding_html_window.find("u-repost-of") != std::string::npos) return "repost";
+  for (const auto &[class_name, relationship_type] : relationship_classes) {
+    if (preceding_html_window.find(class_name) != std::string::npos) return relationship_type;
+  }
   return "mention";
 }
 
@@ -791,11 +819,6 @@ std::string decode_html_entities(const std::string &input_text) {
   return decoded_text;
 }
 
-std::string first_capture_or_empty(const std::string &text, const std::regex &pattern) {
-  std::smatch match;
-  return std::regex_search(text, match, pattern) ? match[1].str() : "";
-}
-
 bool class_value_has_all_classes(const std::string &class_value, const std::vector<std::string> &required_classes) {
   std::istringstream class_stream(class_value);
   std::unordered_set<std::string> present_classes;
@@ -808,9 +831,13 @@ bool class_value_has_all_classes(const std::string &class_value, const std::vect
 
 // Scans by hand because std::regex overflows the stack on a long attribute value in an untrusted page.
 // Returns the position of the first class="..." or class='...' attribute that lists every required class
-size_t find_class_attribute_with_classes(const std::string &html, const std::vector<std::string> &required_classes) {
-  const std::string attribute_name = "class=";
-  size_t position = html.find(attribute_name);
+size_t find_class_attribute_with_classes(const std::string &html, const std::vector<std::string> &required_classes, size_t search_start) {
+  return find_attribute_with_tokens(html, "class=", required_classes, search_start);
+}
+
+// attribute_name includes the equals sign, so "class=" or "rel="
+size_t find_attribute_with_tokens(const std::string &html, const std::string &attribute_name, const std::vector<std::string> &required_tokens, size_t search_start) {
+  size_t position = html.find(attribute_name, search_start);
   while (position != std::string::npos) {
     size_t quote_position = position + attribute_name.size();
     char quote = html[quote_position];
@@ -821,42 +848,171 @@ size_t find_class_attribute_with_classes(const std::string &html, const std::vec
     }
 
     std::string class_value = html.substr(quote_position + 1, value_end - quote_position - 1);
-    if (class_value_has_all_classes(class_value, required_classes)) return position;
+    if (class_value_has_all_classes(class_value, required_tokens)) return position;
     position = html.find(attribute_name, value_end + 1);
   }
   return std::string::npos;
 }
 
-// Reads the first p-author h-card from a short window with regexes, not a full microformats parser
-MentionAuthor extract_author_hcard(const std::string &source_page_html) {
-  static const std::regex single_tag_pattern(
-    R"(<a[^>]*class=["'][^"']*\bp-author\b[^"']*\bh-card\b[^"']*["'][^>]*href=["']([^"']+)["'][^>]*>([^<]*)</a>)");
-  static const std::regex name_tag_pattern(R"(class=["'][^"']*\bp-name\b[^"']*["'][^>]*>([^<]*)<)");
-  static const std::regex url_tag_pattern(R"(class=["'][^"']*\bu-url\b[^"']*["'][^>]*href=["']([^"']+)["'])");
-  static const std::regex photo_tag_pattern(R"(class=["'][^"']*\bu-photo\b[^"']*["'][^>]*src=["']([^"']+)["'])");
-  const size_t search_window_length = 800;
+std::string collapse_whitespace(const std::string &text) {
+  std::string collapsed;
+  bool previous_was_space = true;
+  for (unsigned char character : text) {
+    bool is_space = std::isspace(character) != 0;
+    if (is_space && previous_was_space) continue;
+    collapsed += is_space ? ' ' : static_cast<char>(character);
+    previous_was_space = is_space;
+  }
+  if (!collapsed.empty() && collapsed.back() == ' ') collapsed.pop_back();
+  return collapsed;
+}
 
+// The content is cut at max_element_bytes, so a hostile page cannot make the closing tag search crawl
+std::optional<HtmlElement> read_element_at(const std::string &html, size_t position_in_opening_tag) {
+  static const std::unordered_set<std::string> void_tags = {"img", "input", "link", "meta", "br", "hr", "area", "source"};
+  const size_t max_element_bytes = 4000;
+
+  size_t tag_start = html.rfind('<', position_in_opening_tag);
+  size_t tag_end = html.find('>', position_in_opening_tag);
+  if (tag_start == std::string::npos || tag_end == std::string::npos) return std::nullopt;
+
+  HtmlElement element;
+  element.opening_tag = html.substr(tag_start, tag_end - tag_start + 1);
+  size_t name_end = element.opening_tag.find_first_of(" \t\r\n/>", 1);
+  element.tag_name = element.opening_tag.substr(1, name_end - 1);
+  std::transform(element.tag_name.begin(), element.tag_name.end(), element.tag_name.begin(),
+                 [](unsigned char character) { return std::tolower(character); });
+  if (void_tags.count(element.tag_name)) return element;
+
+  std::string content_region = html.substr(tag_end + 1, max_element_bytes);
+  element.inner_html = content_region.substr(0, find_element_end(content_region, 0, element.tag_name));
+  return element;
+}
+
+std::string read_attribute_value(const std::string &opening_tag, const std::string &attribute_name) {
+  std::string spaced_tag = opening_tag;
+  std::replace_if(spaced_tag.begin(), spaced_tag.end(),
+                  [](unsigned char character) { return character == '\t' || character == '\r' || character == '\n'; },
+                  ' ');
+  const std::string attribute_prefix = " " + attribute_name + "=";
+  size_t attribute_position = spaced_tag.find(attribute_prefix);
+  if (attribute_position == std::string::npos) return "";
+
+  size_t quote_position = attribute_position + attribute_prefix.size();
+  char quote = quote_position < spaced_tag.size() ? spaced_tag[quote_position] : '\0';
+  size_t value_end = (quote == '"' || quote == '\'') ? spaced_tag.find(quote, quote_position + 1) : std::string::npos;
+  if (value_end == std::string::npos) return "";
+  return decode_html_entities(spaced_tag.substr(quote_position + 1, value_end - quote_position - 1));
+}
+
+// The microformats2 value rules for the elements that carry them, falling back to the element's text
+std::string read_property_value(const HtmlElement &element, bool is_url_property) {
+  const std::string &tag = element.tag_name;
+  if (is_url_property && (tag == "a" || tag == "area" || tag == "link")) return read_attribute_value(element.opening_tag, "href");
+  if (is_url_property && tag == "img") return read_attribute_value(element.opening_tag, "src");
+  if (tag == "data" || tag == "input") return read_attribute_value(element.opening_tag, "value");
+  if (tag == "abbr") return read_attribute_value(element.opening_tag, "title");
+  if (tag == "img") return read_attribute_value(element.opening_tag, "alt");
+  return collapse_whitespace(decode_html_entities(strip_html_tags(element.inner_html)));
+}
+
+std::string read_property_inside(const HtmlElement &card, const std::string &property_class, bool is_url_property) {
+  size_t class_attribute_position = find_class_attribute_with_classes(card.inner_html, {property_class});
+  if (class_attribute_position == std::string::npos) return "";
+
+  std::optional<HtmlElement> property_element = read_element_at(card.inner_html, class_attribute_position);
+  return property_element ? read_property_value(*property_element, is_url_property) : "";
+}
+
+// A missing p-name falls back to the element's text and a missing u-url to its href, as the implied property rules do, so a plain author link or name goes through here too
+MentionAuthor read_author_from_card(const HtmlElement &card) {
+  const size_t max_author_name_bytes = 100;
   MentionAuthor author;
 
-  size_t class_attribute_position = find_class_attribute_with_classes(source_page_html, {"p-author", "h-card"});
-  if (class_attribute_position == std::string::npos) return author;
+  author.display_name = read_property_inside(card, "p-name", false);
+  author.profile_url = read_property_inside(card, "u-url", true);
+  author.photo_url = read_property_inside(card, "u-photo", true);
 
-  size_t opening_tag_start = source_page_html.rfind('<', class_attribute_position);
-  if (opening_tag_start == std::string::npos) return author;
-
-  std::string search_window = source_page_html.substr(opening_tag_start, search_window_length);
-
-  std::smatch single_tag_match;
-  if (std::regex_search(search_window, single_tag_match, single_tag_pattern)) {
-    author.profile_url = single_tag_match[1].str();
-    author.display_name = trim_whitespace(single_tag_match[2].str());
-  } else {
-    author.display_name = trim_whitespace(first_capture_or_empty(search_window, name_tag_pattern));
-    author.profile_url = first_capture_or_empty(search_window, url_tag_pattern);
-  }
-  author.display_name = decode_html_entities(author.display_name);
-  author.photo_url = first_capture_or_empty(search_window, photo_tag_pattern);
+  if (author.display_name.empty()) author.display_name = read_property_value(card, false);
+  if (author.profile_url.empty() && card.tag_name == "a") author.profile_url = read_attribute_value(card.opening_tag, "href");
+  if (author.display_name.size() > max_author_name_bytes) author.display_name.clear();
   return author;
+}
+
+// An author element may be the h-card itself, a wrapper holding one, or a plain name or link
+MentionAuthor read_author_at(const std::string &source_page_html, size_t attribute_position) {
+  std::optional<HtmlElement> author_element = read_element_at(source_page_html, attribute_position);
+  if (!author_element) return MentionAuthor{};
+
+  bool is_card = class_value_has_all_classes(read_attribute_value(author_element->opening_tag, "class"), {"h-card"});
+  size_t nested_card_position =
+    is_card ? std::string::npos : find_class_attribute_with_classes(author_element->inner_html, {"h-card"});
+  if (nested_card_position == std::string::npos) return read_author_from_card(*author_element);
+
+  std::optional<HtmlElement> nested_card = read_element_at(author_element->inner_html, nested_card_position);
+  return read_author_from_card(nested_card ? *nested_card : *author_element);
+}
+
+size_t find_author_element(const std::string &source_page_html, size_t search_start) {
+  return std::min(find_class_attribute_with_classes(source_page_html, {"p-author"}, search_start),
+                  find_class_attribute_with_classes(source_page_html, {"u-author"}, search_start));
+}
+
+// Last resort: a rel="author" link that has text. A link tag has none, so it is skipped
+MentionAuthor find_rel_author(const std::string &source_page_html) {
+  const int max_links_checked = 5;
+  size_t search_start = 0;
+  for (int links_checked = 0; links_checked < max_links_checked; links_checked++) {
+    size_t rel_position = find_attribute_with_tokens(source_page_html, "rel=", {"author"}, search_start);
+    if (rel_position == std::string::npos) break;
+
+    std::optional<HtmlElement> link = read_element_at(source_page_html, rel_position);
+    if (link && link->tag_name == "a") {
+      MentionAuthor author = read_author_from_card(*link);
+      if (!author.display_name.empty() && !is_url_on_this_site(author.profile_url)) return author;
+    }
+    search_start = rel_position + 1;
+  }
+  return MentionAuthor{};
+}
+  
+// The nearest h-entry before the link, so a page listing several entries gives the author of the one that links here
+std::optional<size_t> find_entry_start_before(const std::string &source_page_html, size_t link_position) {
+  std::optional<size_t> entry_start;
+  size_t class_attribute_position = find_class_attribute_with_classes(source_page_html, {"h-entry"});
+  while (class_attribute_position != std::string::npos && class_attribute_position < link_position) {
+    size_t tag_start = source_page_html.rfind('<', class_attribute_position);
+    if (tag_start != std::string::npos) entry_start = tag_start;
+    class_attribute_position = find_class_attribute_with_classes(source_page_html, {"h-entry"}, class_attribute_position + 1);
+  }
+  return entry_start;
+}
+
+// Relative references resolve against the source page. Anything that is not http(s), and any path-relative
+// reference, comes back empty
+std::string make_absolute_url(const std::string &source_url, const std::string &reference) {
+  std::optional<FetchTarget> source_target = parse_fetch_target(source_url);
+  if (!source_target) return "";
+  return resolve_redirect_location(*source_target, reference);
+}
+
+// Skips authors pointing at this site, since a reply page often quotes the post it answers together with its author. The cap keeps a hostile page full of such elements from making this run for long. With an h-entry before the link, only an author in its first max_entry_header_bytes counts
+MentionAuthor extract_author(const std::string &source_page_html, size_t link_position) {
+  const int max_authors_checked = 5;
+  const size_t max_entry_header_bytes = 4000;
+  std::optional<size_t> entry_start = find_entry_start_before(source_page_html, link_position);
+  size_t search_start = entry_start.value_or(0);
+  size_t search_end = entry_start ? search_start + max_entry_header_bytes : std::string::npos;
+  for (int authors_checked = 0; authors_checked < max_authors_checked; authors_checked++) {
+    size_t author_position = find_author_element(source_page_html, search_start);
+    if (author_position == std::string::npos || author_position > search_end) break;
+
+    MentionAuthor author = read_author_at(source_page_html, author_position);
+    bool has_identity = !author.display_name.empty() || !author.profile_url.empty();
+    if (has_identity && !is_url_on_this_site(author.profile_url)) return author;
+    search_start = author_position + 1;
+  }
+  return find_rel_author(source_page_html);
 }
 
 std::string strip_html_tags(const std::string &html) {
@@ -943,6 +1099,26 @@ bool is_webmention_target_page(const std::string &target_url) {
   return is_url_on_this_site(target_url) && !has_prefix(target_url.substr(site_base_url.size()), "/api/");
 }
 
+// A sender may write the same page with or without a trailing slash, so reuse the spelling already stored
+std::string find_stored_source_spelling(sqlite3 *database_handle, const std::string &source_url,
+                                        const std::string &target_page_url) {
+  bool has_trailing_slash = source_url.back() == '/';
+  std::string other_spelling = has_trailing_slash ? source_url.substr(0, source_url.size() - 1) : source_url + "/";
+  SqliteStatement statement(database_handle,
+                            "SELECT source FROM webmention_log WHERE target = ? AND source IN (?, ?) "
+                            "ORDER BY source = ? DESC LIMIT 1");
+  if (!statement.is_prepared()) return source_url;
+
+  statement.bind_text(1, target_page_url);
+  statement.bind_text(2, source_url);
+  statement.bind_text(3, other_spelling);
+  statement.bind_text(4, source_url);
+  if (!statement.step_row()) return source_url;
+
+  json stored_source = statement.column_text_or_null(0);
+  return stored_source.is_string() ? stored_source.get<std::string>() : source_url;
+}
+  
 bool upsert_webmention_record(sqlite3 *database_handle, const std::string &source_url, const std::string &target_url,
                             const std::string &relationship_type, const MentionAuthor &author,
                             const std::string &content_excerpt, const std::string &visitor_ip_hash) {
@@ -1051,11 +1227,13 @@ void handle_post_webmention(const httplib::Request &request, httplib::Response &
   }
 
   std::string relationship_type = classify_mention_relationship_type(*source_page_html, link_position);
-  MentionAuthor author = extract_author_hcard(*source_page_html);
+  MentionAuthor author = extract_author(*source_page_html, link_position);
+  author.profile_url = make_absolute_url(source_url, author.profile_url);
+  author.photo_url = make_absolute_url(source_url, author.photo_url);
   std::string content_excerpt = extract_content_excerpt(*source_page_html);
   std::string target_page_url = target_url.substr(0, target_url.find('#'));
-  bool saved = upsert_webmention_record(database.handle(), source_url, target_page_url, relationship_type, author,
-                                        content_excerpt, visitor_ip_hash);
+  std::string stored_source_url = find_stored_source_spelling(database.handle(), source_url, target_page_url);
+  bool saved = upsert_webmention_record(database.handle(), stored_source_url, target_page_url, relationship_type, author, content_excerpt, visitor_ip_hash);
   if (!saved) {
     send_json(response, 500, json{{"error", "db_write_failed"}});
     return;

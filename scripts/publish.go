@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
@@ -32,18 +33,17 @@ const (
 	webmention_user_agent      = "lorementions/1.0"
 	webmention_request_timeout = 15 * time.Second
 	max_discovery_body_bytes   = 1 << 20
+	max_excerpt_runes          = 280
+	excerpt_search_bytes       = 4000
 )
 
 // each level needs a matching .entry-row .lvl[data-lvl="..."] rule in styles.css
 var allowed_levels = []string{"info", "warn", "note"}
 
-// each kind needs a matching entry under params.note_kinds in hugo.toml and in kind_emojis
-var allowed_kinds = []string{"reply", "like", "bookmark", "quote"}
-
+// each kind needs a matching entry under params.note_kinds in hugo.toml
 var kind_emojis = map[string]string{
 	"reply":    "↩️",
 	"like":     "❤️",
-	"bookmark": "🔖",
 	"quote":    "💬",
 }
 
@@ -57,6 +57,10 @@ var (
 	html_link_or_anchor       = regexp.MustCompile(`(?i)<(?:link|a)\s[^>]*>`)
 	rel_attribute             = regexp.MustCompile(`(?i)\srel=["']([^"']*)["']`)
 	href_attribute            = regexp.MustCompile(`(?i)\shref=["']([^"']*)["']`)
+	title_element             = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	e_content_open            = regexp.MustCompile(`(?i)<([a-z][a-z0-9]*)\s[^>]*class=["'][^"']*\be-content\b[^"']*["'][^>]*>`)
+	html_tag                  = regexp.MustCompile(`(?s)<[^>]*>`)
+	link_text_escaper         = strings.NewReplacer(`\`, `\\`, `[`, `\[`, `]`, `\]`)
 )
 
 var (
@@ -90,6 +94,21 @@ func run_command(args []string) error {
 		return run_post(args[1])
 	case "note":
 		return run_note()
+	case "like":
+		if len(args) != 2 {
+			return err_usage
+		}
+		return run_like(args[1])
+	case "repost":
+		if len(args) != 2 {
+			return err_usage
+		}
+		return run_repost(args[1])
+	case "mention":
+		if len(args) < 3 {
+			return err_usage
+		}
+		return run_mention(args[1], args[2:])
 	default:
 		return err_usage
 	}
@@ -99,10 +118,13 @@ func print_usage() {
 	fmt.Fprintln(os.Stderr, "usage:")
 	fmt.Fprintln(os.Stderr, "  publish blog <path-to-md-file-in-posts-dir>")
 	fmt.Fprintln(os.Stderr, "  publish note")
+	fmt.Fprintln(os.Stderr, "  publish like <url>")
+	fmt.Fprintln(os.Stderr, "  publish repost <url>")
+	fmt.Fprintln(os.Stderr, "  publish mention <source-url-on-this-site> <target-url>...")
 }
 
 func run_note() error {
-	body, err := compose_in_editor("cv-note-*.md")
+	body, err := compose_in_editor("cv-note-*.md", "")
 	if err != nil {
 		return err
 	}
@@ -116,9 +138,12 @@ func run_note() error {
 	source_url := prompt("source url (optional -- sends a webmention): ")
 	entry_kind := ""
 	if source_url != "" {
-		entry_kind = pick_kind(suggest_kind(body))
+		entry_kind = "reply"
 	}
+	return publish_note(body, level, tags, source_url, entry_kind)
+}
 
+func publish_note(body, level string, tags []string, source_url, entry_kind string) error {
 	published := time.Now()
 	id, err := new_note_id(published)
 	if err != nil {
@@ -146,6 +171,124 @@ func run_note() error {
 		fmt.Printf("  source: %s (%s)\n", source_url, entry_kind)
 	}
 	return nil
+}
+
+func run_like(target_url string) error {
+	if err := check_http_url(target_url); err != nil {
+		return err
+	}
+	page_html, err := fetch_page(target_url)
+	if err != nil {
+		return err
+	}
+
+	body := fmt.Sprintf("Chezter liked %s.", markdown_link(page_title(page_html, target_url), target_url))
+	return publish_note(body, default_level, []string{}, target_url, "like")
+}
+
+func run_repost(target_url string) error {
+	if err := check_http_url(target_url); err != nil {
+		return err
+	}
+	page_html, err := fetch_page(target_url)
+	if err != nil {
+		return err
+	}
+
+	excerpt := extract_excerpt(page_html)
+	if excerpt == "" {
+		fmt.Fprintln(os.Stderr, "no e-content found on that page, write the quote by hand")
+	}
+	draft := fmt.Sprintf("Chezter quoted %s—\n\n> %s\n", markdown_link(page_title(page_html, target_url), target_url), excerpt)
+
+	body, err := compose_in_editor("cv-repost-*.md", draft)
+	if err != nil {
+		return err
+	}
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return errors.New("note body can't be empty")
+	}
+	return publish_note(body, default_level, []string{}, target_url, "quote")
+}
+
+func check_http_url(raw_url string) error {
+	parsed, err := url.Parse(raw_url)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return fmt.Errorf("%q is not an http(s) url", raw_url)
+	}
+	return nil
+}
+
+func fetch_page(page_url string) (string, error) {
+	request, err := http.NewRequest(http.MethodGet, page_url, nil)
+	if err != nil {
+		return "", fmt.Errorf("building request: %w", err)
+	}
+	request.Header.Set("User-Agent", webmention_user_agent)
+
+	response, err := http_client.Do(request)
+	if err != nil {
+		return "", fmt.Errorf("fetching %s: %w", page_url, err)
+	}
+	defer response.Body.Close()
+
+	if response.StatusCode >= 400 {
+		return "", fmt.Errorf("%s returned %d", page_url, response.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, max_discovery_body_bytes))
+	if err != nil {
+		return "", fmt.Errorf("reading %s: %w", page_url, err)
+	}
+	return string(body), nil
+}
+
+func page_title(page_html, page_url string) string {
+	if match := title_element.FindStringSubmatch(page_html); match != nil {
+		title := strings.TrimSpace(whitespace_run.ReplaceAllString(html.UnescapeString(match[1]), " "))
+		if title != "" {
+			return title
+		}
+	}
+	if parsed, err := url.Parse(page_url); err == nil {
+		return parsed.Host
+	}
+	return page_url
+}
+
+// stops at the first closing tag of the same name, so a nested element ends the excerpt early
+func extract_excerpt(page_html string) string {
+	match := e_content_open.FindStringSubmatchIndex(page_html)
+	if match == nil {
+		return ""
+	}
+
+	tag_name := page_html[match[2]:match[3]]
+	region := page_html[match[1]:min(match[1]+excerpt_search_bytes, len(page_html))]
+	if end := strings.Index(region, "</"+tag_name); end >= 0 {
+		region = region[:end]
+	}
+
+	text := html.UnescapeString(html_tag.ReplaceAllString(region, " "))
+	text = strings.TrimSpace(whitespace_run.ReplaceAllString(text, " "))
+	return truncate_at_word(text, max_excerpt_runes)
+}
+
+func truncate_at_word(text string, max_runes int) string {
+	runes := []rune(text)
+	if len(runes) <= max_runes {
+		return text
+	}
+
+	kept := string(runes[:max_runes])
+	if cut := strings.LastIndex(kept, " "); cut > 0 {
+		kept = kept[:cut]
+	}
+	return kept + "…"
+}
+
+func markdown_link(text, link_url string) string {
+	return fmt.Sprintf("[%s](<%s>)", link_text_escaper.Replace(text), link_url)
 }
 
 func run_post(draft_path string) error {
@@ -177,10 +320,11 @@ func run_post(draft_path string) error {
 	}
 
 	summary := prompt("summary: ")
+	categories := split_tags(prompt("categories (comma-separated): "))
 	tags := split_tags(prompt("tags (comma-separated): "))
 
 	date := time.Now().Format(frontmatter_date_layout)
-	frontmatter := build_frontmatter(title, slug, date, summary, tags)
+	frontmatter := build_frontmatter(title, slug, date, summary, categories, tags)
 	if err := write_atomic(published_path, frontmatter+string(body)); err != nil {
 		return fmt.Errorf("writing %s: %w", published_path, err)
 	}
@@ -220,41 +364,33 @@ func build_note_frontmatter(id int, published time.Time, title, level, source_ur
 		fmt.Fprintf(&frontmatter, "source_url = %s\n", strconv.Quote(source_url))
 		fmt.Fprintf(&frontmatter, "entry_kind = %s\n", strconv.Quote(entry_kind))
 	}
-	write_tags(&frontmatter, tags)
+	write_string_list(&frontmatter, "tags", tags)
 	frontmatter.WriteString("+++\n\n")
 	return frontmatter.String()
 }
 
-func build_frontmatter(title, slug, date, summary string, tags []string) string {
+func build_frontmatter(title, slug, date, summary string, categories, tags []string) string {
 	var frontmatter strings.Builder
 	frontmatter.WriteString("+++\n")
 	fmt.Fprintf(&frontmatter, "title = %s\n", strconv.Quote(title))
 	fmt.Fprintf(&frontmatter, "date = %s\n", date)
 	fmt.Fprintf(&frontmatter, "slug = %s\n", strconv.Quote(slug))
 	fmt.Fprintf(&frontmatter, "summary = %s\n", strconv.Quote(summary))
-	write_tags(&frontmatter, tags)
+	write_string_list(&frontmatter, "categories", categories)
+	write_string_list(&frontmatter, "tags", tags)
 	frontmatter.WriteString("+++\n\n")
 	return frontmatter.String()
 }
 
-func write_tags(frontmatter *strings.Builder, tags []string) {
-	quoted_tags := make([]string, len(tags))
-	for index, tag := range tags {
-		quoted_tags[index] = strconv.Quote(tag)
+func write_string_list(frontmatter *strings.Builder, key string, values []string) {
+	quoted_values := make([]string, len(values))
+	for index, value := range values {
+		quoted_values[index] = strconv.Quote(value)
 	}
-	fmt.Fprintf(frontmatter, "tags = [%s]\n", strings.Join(quoted_tags, ", "))
+	fmt.Fprintf(frontmatter, "%s = [%s]\n", key, strings.Join(quoted_values, ", "))
 }
 
-func suggest_kind(body string) string {
-	for _, line := range strings.Split(body, "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), ">") {
-			return "quote"
-		}
-	}
-	return "reply"
-}
-
-func compose_in_editor(scratch_pattern string) (string, error) {
+func compose_in_editor(scratch_pattern, initial_content string) (string, error) {
 	scratch_file, err := os.CreateTemp("/tmp", scratch_pattern)
 	if err != nil {
 		return "", fmt.Errorf("creating scratch file: %w", err)
@@ -262,6 +398,9 @@ func compose_in_editor(scratch_pattern string) (string, error) {
 	scratch_path := scratch_file.Name()
 	defer os.Remove(scratch_path)
 	scratch_file.Close()
+	if err := os.WriteFile(scratch_path, []byte(initial_content), 0600); err != nil {
+		return "", fmt.Errorf("writing scratch file: %w", err)
+	}
 
 	editor := os.Getenv("EDITOR")
 	if editor == "" {
@@ -302,27 +441,6 @@ func pick_level() string {
 
 	fmt.Println("not recognized, defaulting to note")
 	return default_level
-}
-
-func pick_kind(default_kind string) string {
-	fmt.Println("kind:")
-	for index, kind := range allowed_kinds {
-		fmt.Printf("  %d) %s\n", index+1, kind)
-	}
-
-	choice := prompt(fmt.Sprintf("choice [default: %s]: ", default_kind))
-	if choice == "" {
-		return default_kind
-	}
-	if number, err := strconv.Atoi(choice); err == nil && number >= 1 && number <= len(allowed_kinds) {
-		return allowed_kinds[number-1]
-	}
-	if slices.Contains(allowed_kinds, choice) {
-		return choice
-	}
-
-	fmt.Printf("not recognized, defaulting to %s\n", default_kind)
-	return default_kind
 }
 
 func new_note_id(published time.Time) (int, error) {
@@ -382,6 +500,24 @@ func run_hugo_build() error {
 	fmt.Print(string(output))
 	if err != nil {
 		return fmt.Errorf("hugo build failed: %w", err)
+	}
+	return nil
+}
+
+func run_mention(source_url string, target_urls []string) error {
+	if source_url != site_base_url && !strings.HasPrefix(source_url, site_base_url+"/") {
+		return fmt.Errorf("source %s is not on %s", source_url, site_base_url)
+	}
+
+	failed := 0
+	for _, target_url := range target_urls {
+		if err := send_webmention(source_url, target_url); err != nil {
+			fmt.Fprintf(os.Stderr, "  %s: %v\n", target_url, err)
+			failed++
+		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d of %d webmentions failed", failed, len(target_urls))
 	}
 	return nil
 }
