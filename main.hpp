@@ -27,11 +27,13 @@ extern const std::string site_base_url;
 extern const std::string bind_address;
 extern const std::string admin_token;
 extern const std::string ip_hash_secret;
+extern const bool        message_token_required;
 extern const int         server_port_number;
 extern const std::string guestbook_page;
 extern const std::string blog_page_prefix;
 extern const std::string notes_page_prefix;
 extern const std::string photos_page_prefix;
+extern const std::string message_honeypot_field;
 extern const size_t      max_page_length;
 extern const size_t      max_name_length;
 extern const size_t      max_website_length;
@@ -42,21 +44,34 @@ extern const size_t      max_fetched_page_bytes;
 extern const int         max_fetch_seconds;
 extern const int         max_messages_per_hour;
 extern const int         max_webmentions_per_hour;
-extern const int         author_reaction_count;
-extern const int         sqlite_busy_timeout_milliseconds;
+extern const int         max_queued_webmentions;
+extern const int         max_mentions_per_host_per_day;
+extern const int webmention_requeue_cooldown_minutes;
+extern const int webmention_worker_idle_milliseconds;
+extern const int min_message_submit_seconds;
+extern const int max_message_token_age_seconds;
+extern const int author_reaction_count;
+extern const int sqlite_busy_timeout_milliseconds;
 
 // ---------- shared helpers: text and validation ----------
 
 std::string trim_whitespace(const std::string &input_text);
+std::string to_lowercase(const std::string &input_text);
 bool        has_prefix(const std::string &text,
                        const std::string &prefix);
 bool is_valid_slug(const std::string &candidate_slug);
 bool is_valid_id(const std::string &candidate_id_text);
 bool is_valid_page(const std::string &candidate_page);
 bool is_url_on_this_site(const std::string &url);
+bool is_https_url(const std::string &url);
+std::string
+  alternate_trailing_slash_spelling(const std::string &url);
+bool contains_link_text(const std::string &text);
 
 // ---------- shared helpers: visitor identity ----------
 
+std::string to_hex_string(const unsigned char *bytes,
+                          unsigned int         length);
 std::string hash_ip_address(const std::string &ip_address);
 std::string
   get_visitor_ip_hash(const httplib::Request &request);
@@ -195,6 +210,13 @@ class SqliteStatement {
 
 bool execute_sql(sqlite3    *database_handle,
                  const char *sql_text);
+bool column_exists(sqlite3           *database_handle,
+                   const std::string &table_name,
+                   const std::string &column_name);
+bool add_column_if_missing(
+  sqlite3 *database_handle, const std::string &table_name,
+  const std::string &column_name,
+  const std::string &column_definition);
 bool open_database_or_send_error(
   const SqliteConnection &database,
   httplib::Response      &response);
@@ -231,12 +253,31 @@ void register_reaction_routes(httplib::Server &server);
 // ---------- messages (guestbook and comments) ----------
 
 std::string
-  read_reply_text(const std::string &request_body);
+     read_reply_text(const std::string &request_body);
+bool is_allowed_origin(const httplib::Request &request);
+std::string
+  sign_message_token(const std::string &issued_at_text,
+                     const std::string &visitor_ip_hash);
+std::string
+     make_message_token(const std::string &visitor_ip_hash);
+bool is_message_token_valid(
+  const std::string &token,
+  const std::string &visitor_ip_hash);
+bool message_text_seen_recently(
+  sqlite3           *database_handle,
+  const std::string &message_text);
+std::string
+  find_message_spam_reason(sqlite3 *database_handle,
+                           const std::string &name,
+                           const std::string &website,
+                           const std::string &message_text);
 sqlite3_int64 insert_message(
   sqlite3 *database_handle, const std::string &name,
   const std::string &website,
   const std::string &message_text, const std::string &page,
-  const std::string &visitor_ip_hash);
+  const std::string &visitor_ip_hash,
+  const std::string &status,
+  const std::string &flag_reason);
 json list_messages_json(sqlite3           *database_handle,
                         const std::string &status_filter,
                         bool include_private_fields,
@@ -249,11 +290,17 @@ bool reject_message(sqlite3      *database_handle,
 bool reply_to_message(sqlite3           *database_handle,
                       sqlite3_int64      message_id,
                       const std::string &reply_text);
+void handle_get_message_token(
+  const httplib::Request &request,
+  httplib::Response      &response);
 void handle_post_message(const httplib::Request &request,
                          httplib::Response      &response);
 void handle_get_messages(const httplib::Request &request,
                          httplib::Response      &response);
 void handle_get_pending_messages(
+  const httplib::Request &request,
+  httplib::Response      &response);
+void handle_get_recent_messages(
   const httplib::Request &request,
   httplib::Response      &response);
 void handle_approve_message(const httplib::Request &request,
@@ -298,8 +345,11 @@ std::optional<FetchTarget>
 std::string
   resolve_redirect_location(const FetchTarget &current,
                             const std::string &location);
+// final_status is set to the last HTTP status received, or
+// 0 when no response arrived
 std::optional<std::string>
-  fetch_url_body(const std::string &start_url);
+  fetch_url_body(const std::string &start_url,
+                 int               *final_status = nullptr);
 
 // ---------- webmentions: reading source pages ----------
 
@@ -379,12 +429,46 @@ size_t      find_element_end(const std::string &html,
 std::string extract_content_excerpt(
   const std::string &source_page_html);
 
-// ---------- webmentions: storage, handlers and routes
+// ---------- webmentions: storage, queue, handlers and
+// routes
 // ----------
+
+// A webmention waiting for the worker to fetch its source.
+// target is kept exactly as the sender wrote it, since the
+// source page has to link to that spelling
+struct QueuedWebmention {
+    sqlite3_int64 id = 0;
+    std::string   source;
+    std::string   target;
+    std::string   ip_hash;
+};
 
 bool is_webmention_target_page(
   const std::string &target_url);
+std::string
+  canonical_target_url(const std::string &target_url);
 std::string find_stored_source_spelling(
+  sqlite3 *database_handle, const std::string &source_url,
+  const std::string &target_page_url);
+int  count_queued_webmentions(sqlite3 *database_handle);
+bool queue_webmention(sqlite3           *database_handle,
+                      const std::string &source_url,
+                      const std::string &target_url,
+                      const std::string &visitor_ip_hash);
+std::optional<QueuedWebmention>
+     claim_next_queued_webmention(sqlite3 *database_handle);
+bool finish_queued_webmention(
+  sqlite3 *database_handle, sqlite3_int64 queue_id,
+  const std::string &final_status);
+int count_recent_mentions_from_host(
+  sqlite3 *database_handle, const std::string &source_url);
+std::string find_webmention_spam_reason(
+  sqlite3             *database_handle,
+  const std::string   &relationship_type,
+  const std::string   &source_url,
+  const MentionAuthor &author,
+  const std::string   &content_excerpt);
+bool mark_webmention_source_gone(
   sqlite3 *database_handle, const std::string &source_url,
   const std::string &target_page_url);
 bool upsert_webmention_record(
@@ -393,14 +477,22 @@ bool upsert_webmention_record(
   const std::string   &relationship_type,
   const MentionAuthor &author,
   const std::string   &content_excerpt,
-  const std::string   &visitor_ip_hash);
+  const std::string   &visitor_ip_hash,
+  const std::string   &status,
+  const std::string   &flag_reason);
 json list_webmentions_json(
   sqlite3           *database_handle,
   const std::string &status_filter,
-  const std::string &target_url_filter);
+  const std::string &target_url_filter,
+  bool               include_private_fields);
 bool set_webmention_status(sqlite3      *database_handle,
                            sqlite3_int64 mention_id,
                            const std::string &new_status);
+void process_queued_webmention(
+  const QueuedWebmention &queued);
+bool process_next_queued_webmention();
+void prune_old_webmention_queue_rows();
+void run_webmention_worker();
 void handle_post_webmention(const httplib::Request &request,
                             httplib::Response &response);
 void handle_get_webmentions(const httplib::Request &request,

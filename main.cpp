@@ -12,6 +12,7 @@
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -44,12 +45,18 @@ const std::string admin_token =
   env_value_or_default("LOREKEEPER_ADMIN_TOKEN", "");
 const std::string ip_hash_secret =
   env_value_or_default("LOREKEEPER_IP_HASH_SECRET", "");
+// Switch to 0 to turn off
+const bool message_token_required =
+  env_value_or_default("LOREKEEPER_REQUIRE_MESSAGE_TOKEN",
+                       "1") == "1" &&
+  !ip_hash_secret.empty();
 const int server_port_number = std::stoi(
   env_value_or_default("LOREKEEPER_PORT", "3050"));
 const std::string guestbook_page           = "guestbook";
 const std::string blog_page_prefix         = "blog/";
 const std::string notes_page_prefix        = "notes/";
 const std::string photos_page_prefix       = "photos/";
+const std::string message_honeypot_field   = "fax";
 const size_t      max_page_length          = 120;
 const size_t      max_name_length          = 80;
 const size_t      max_website_length       = 200;
@@ -60,8 +67,14 @@ const size_t      max_fetched_page_bytes   = 512 * 1024;
 const int         max_fetch_seconds        = 10;
 const int         max_messages_per_hour    = 5;
 const int         max_webmentions_per_hour = 10;
-const int         author_reaction_count    = 1;
-const int         sqlite_busy_timeout_milliseconds = 5000;
+const int         max_queued_webmentions   = 50;
+const int         max_mentions_per_host_per_day       = 5;
+const int         webmention_requeue_cooldown_minutes = 5;
+const int webmention_worker_idle_milliseconds = 2000;
+const int min_message_submit_seconds          = 3;
+const int max_message_token_age_seconds       = 3600;
+const int author_reaction_count               = 1;
+const int sqlite_busy_timeout_milliseconds    = 5000;
 
 // ---------- shared helpers: text and validation ----------
 
@@ -73,6 +86,16 @@ std::string trim_whitespace(const std::string &input_text) {
     input_text.find_last_not_of(" \t\r\n");
   return input_text.substr(
     first_non_space, last_non_space - first_non_space + 1);
+}
+
+std::string to_lowercase(const std::string &input_text) {
+  std::string lowercased = input_text;
+  std::transform(lowercased.begin(), lowercased.end(),
+                 lowercased.begin(),
+                 [](unsigned char character) {
+                   return std::tolower(character);
+                 });
+  return lowercased;
 }
 
 bool has_prefix(const std::string &text,
@@ -126,7 +149,39 @@ bool is_url_on_this_site(const std::string &url) {
          has_prefix(url, site_base_url + "/");
 }
 
+bool is_https_url(const std::string &url) {
+  return has_prefix(url, "https://");
+}
+
+// A sender may write the same page with or without a
+// trailing slash
+std::string alternate_trailing_slash_spelling(
+  const std::string &url) {
+  bool has_trailing_slash =
+    !url.empty() && url.back() == '/';
+  return has_trailing_slash ? url.substr(0, url.size() - 1)
+                            : url + "/";
+}
+
+// Deliberately crude: any "://" or "www." counts as a link
+bool contains_link_text(const std::string &text) {
+  std::string lowercased_text = to_lowercase(text);
+  return lowercased_text.find("://") != std::string::npos ||
+         lowercased_text.find("www.") != std::string::npos;
+}
+
 // ---------- shared helpers: visitor identity ----------
+
+std::string to_hex_string(const unsigned char *bytes,
+                          unsigned int         length) {
+  std::stringstream hex_text;
+  for (unsigned int i = 0; i < length; i++) {
+    hex_text << std::hex << std::setw(2)
+             << std::setfill('0')
+             << static_cast<int>(bytes[i]);
+  }
+  return hex_text.str();
+}
 
 // Plain SHA-256 until LOREKEEPER_IP_HASH_SECRET is set.
 // Setting or changing the secret changes every hash, so
@@ -147,13 +202,7 @@ std::string hash_ip_address(const std::string &ip_address) {
          ip_address.size(), digest_bytes, &digest_length);
   }
 
-  std::stringstream hex_digest;
-  for (unsigned int i = 0; i < digest_length; i++) {
-    hex_digest << std::hex << std::setw(2)
-               << std::setfill('0')
-               << static_cast<int>(digest_bytes[i]);
-  }
-  return hex_digest.str();
+  return to_hex_string(digest_bytes, digest_length);
 }
 
 // X-Real-IP is only trustworthy while Caddy sets it and
@@ -263,6 +312,38 @@ bool execute_sql(sqlite3    *database_handle,
                       nullptr, nullptr) == SQLITE_OK;
 }
 
+bool column_exists(sqlite3           *database_handle,
+                   const std::string &table_name,
+                   const std::string &column_name) {
+  SqliteStatement table_info(database_handle,
+                             "PRAGMA table_info(" +
+                               table_name + ")");
+  if (!table_info.is_prepared()) { return false; }
+
+  while (table_info.step_row()) {
+    if (table_info.column_text_or_null(1) == column_name) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// CREATE TABLE IF NOT EXISTS never changes a table that is
+// already there, so a new column needs this on startup
+bool add_column_if_missing(
+  sqlite3 *database_handle, const std::string &table_name,
+  const std::string &column_name,
+  const std::string &column_definition) {
+  if (column_exists(database_handle, table_name,
+                    column_name)) {
+    return true;
+  }
+  std::string alter_sql = "ALTER TABLE " + table_name +
+                          " ADD COLUMN " + column_name +
+                          " " + column_definition;
+  return execute_sql(database_handle, alter_sql.c_str());
+}
+
 bool open_database_or_send_error(
   const SqliteConnection &database,
   httplib::Response      &response) {
@@ -319,7 +400,7 @@ int count_approved_likes_for_post(
 
   statement.bind_text(1, post_url);
   statement.bind_text(
-    2, post_url.substr(0, post_url.size() - 1));
+    2, alternate_trailing_slash_spelling(post_url));
   return statement.step_row() ? statement.column_int(0) : 0;
 }
 
@@ -478,15 +559,124 @@ std::string
     get_string_field(parsed_body, "reply_message"));
 }
 
+// Browsers always send Origin on a cross-site POST, so this
+// stops other sites' forms. A script can forge the header,
+// so it is not a spam defence on its own
+bool is_allowed_origin(const httplib::Request &request) {
+  std::string origin = request.get_header_value("Origin");
+  return origin.empty() || origin == site_base_url;
+}
+
+// The token is the time it was issued plus an HMAC of that
+// time and the visitor, so the server can tell how long the
+// form was open without storing anything
+std::string
+  sign_message_token(const std::string &issued_at_text,
+                     const std::string &visitor_ip_hash) {
+  std::string signed_text =
+    "message-token:" + issued_at_text + ":" +
+    visitor_ip_hash;
+  unsigned char digest_bytes[EVP_MAX_MD_SIZE];
+  unsigned int  digest_length = 0;
+  HMAC(EVP_sha256(), ip_hash_secret.data(),
+       static_cast<int>(ip_hash_secret.size()),
+       reinterpret_cast<const unsigned char *>(
+         signed_text.data()),
+       signed_text.size(), digest_bytes, &digest_length);
+  return to_hex_string(digest_bytes, digest_length);
+}
+
+std::string
+  make_message_token(const std::string &visitor_ip_hash) {
+  std::string issued_at_text =
+    std::to_string(std::time(nullptr));
+  return issued_at_text + "." +
+         sign_message_token(issued_at_text,
+                            visitor_ip_hash);
+}
+
+bool is_message_token_valid(
+  const std::string &token,
+  const std::string &visitor_ip_hash) {
+  size_t separator_position = token.find('.');
+  if (separator_position == std::string::npos) {
+    return false;
+  }
+
+  std::string issued_at_text =
+    token.substr(0, separator_position);
+  std::string sent_signature =
+    token.substr(separator_position + 1);
+  if (!is_valid_id(issued_at_text)) { return false; }
+
+  std::string expected_signature =
+    sign_message_token(issued_at_text, visitor_ip_hash);
+  bool signature_matches =
+    sent_signature.size() == expected_signature.size() &&
+    CRYPTO_memcmp(sent_signature.data(),
+                  expected_signature.data(),
+                  expected_signature.size()) == 0;
+  if (!signature_matches) { return false; }
+
+  long long age_seconds =
+    static_cast<long long>(std::time(nullptr)) -
+    std::stoll(issued_at_text);
+  return age_seconds >= min_message_submit_seconds &&
+         age_seconds <= max_message_token_age_seconds;
+}
+
+bool message_text_seen_recently(
+  sqlite3           *database_handle,
+  const std::string &message_text) {
+  SqliteStatement statement(
+    database_handle,
+    "SELECT COUNT(*) FROM messages WHERE message = ? AND "
+    "created_at > datetime('now', '-1 day')");
+  if (!statement.is_prepared()) { return false; }
+
+  statement.bind_text(1, message_text);
+  return statement.step_row() &&
+         statement.column_int(0) > 0;
+}
+
+// An empty string means nothing looked wrong. The checks
+// are meant to catch obvious spam, anything else is
+// published
+std::string find_message_spam_reason(
+  sqlite3 *database_handle, const std::string &name,
+  const std::string &website,
+  const std::string &message_text) {
+  if (contains_link_text(message_text)) {
+    return "link in message";
+  }
+  if (contains_link_text(name)) { return "link in name"; }
+
+  std::string lowercased_website = to_lowercase(website);
+  bool        website_is_link =
+    has_prefix(lowercased_website, "http://") ||
+    has_prefix(lowercased_website, "https://");
+  if (!website.empty() && !website_is_link) {
+    return "website is not an http(s) link";
+  }
+  if (message_text_seen_recently(database_handle,
+                                 message_text)) {
+    return "duplicate message";
+  }
+  return "";
+}
+
 sqlite3_int64 insert_message(
   sqlite3 *database_handle, const std::string &name,
   const std::string &website,
   const std::string &message_text, const std::string &page,
-  const std::string &visitor_ip_hash) {
+  const std::string &visitor_ip_hash,
+  const std::string &status,
+  const std::string &flag_reason) {
   SqliteStatement statement(
     database_handle,
     "INSERT INTO messages (name, website, message, "
-    "ip_hash, page) VALUES (?, ?, ?, ?, ?)");
+    "ip_hash, page, status, flag_reason) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?)");
   if (!statement.is_prepared()) { return 0; }
 
   statement.bind_optional_text(1, name);
@@ -494,6 +684,8 @@ sqlite3_int64 insert_message(
   statement.bind_text(3, message_text);
   statement.bind_text(4, visitor_ip_hash);
   statement.bind_text(5, page);
+  statement.bind_text(6, status);
+  statement.bind_optional_text(7, flag_reason);
   return statement.execute()
          ? sqlite3_last_insert_rowid(database_handle)
          : 0;
@@ -508,7 +700,7 @@ json list_messages_json(sqlite3           *database_handle,
 
   std::string sql_query =
     "SELECT id, name, website, email, message, "
-    "reply_message, ip_hash, created_at, page "
+    "reply_message, ip_hash, created_at, page, flag_reason "
     "FROM messages WHERE status = ?";
   if (has_page_filter) { sql_query += " AND page = ?"; }
   sql_query += " ORDER BY created_at DESC";
@@ -535,6 +727,8 @@ json list_messages_json(sqlite3           *database_handle,
     if (include_private_fields) {
       message["email"]   = statement.column_text_or_null(3);
       message["ip_hash"] = statement.column_text_or_null(6);
+      message["flag_reason"] =
+        statement.column_text_or_null(9);
     }
     messages_json.push_back(message);
   }
@@ -584,8 +778,30 @@ bool reply_to_message(sqlite3           *database_handle,
   return statement.execute_and_check_any_row_changed();
 }
 
+// An empty token means the secret is not set, so the form
+// has nothing to send and the server has nothing to check
+void handle_get_message_token(
+  const httplib::Request &request,
+  httplib::Response      &response) {
+  response.set_header("Cache-Control", "no-store");
+  std::string token =
+    ip_hash_secret.empty()
+      ? ""
+      : make_message_token(get_visitor_ip_hash(request));
+  send_json(response, 200,
+            json{
+              {"token", token}
+  });
+}
+
 void handle_post_message(const httplib::Request &request,
                          httplib::Response      &response) {
+  if (!is_allowed_origin(request)) {
+    send_message_error(response, 403,
+                       "request not allowed.");
+    return;
+  }
+
   json submitted_message =
     json::parse(request.body, nullptr, false);
   if (!submitted_message.is_object()) {
@@ -625,8 +841,30 @@ void handle_post_message(const httplib::Request &request,
     return;
   }
 
+  // A hidden field a person never fills in. The bot gets
+  // the same answer as a held message and nothing is stored
+  if (!get_string_field(submitted_message,
+                        message_honeypot_field)
+         .empty()) {
+    send_json(response, 201,
+              json{
+                {    "id",         0},
+                {"status", "pending"}
+    });
+    return;
+  }
+
   std::string visitor_ip_hash =
     get_visitor_ip_hash(request);
+  if (message_token_required &&
+      !is_message_token_valid(
+        get_string_field(submitted_message, "token"),
+        visitor_ip_hash)) {
+    send_message_error(
+      response, 400,
+      "please reload the page and try again.");
+    return;
+  }
 
   SqliteConnection database(messages_db_file_path);
   if (!open_database_or_send_error(database, response)) {
@@ -640,9 +878,14 @@ void handle_post_message(const httplib::Request &request,
     return;
   }
 
-  sqlite3_int64 new_message_id =
-    insert_message(database.handle(), name, website,
-                   message_text, page, visitor_ip_hash);
+  std::string flag_reason = find_message_spam_reason(
+    database.handle(), name, website, message_text);
+  std::string status =
+    flag_reason.empty() ? "approved" : "pending";
+
+  sqlite3_int64 new_message_id = insert_message(
+    database.handle(), name, website, message_text, page,
+    visitor_ip_hash, status, flag_reason);
   if (new_message_id == 0) {
     send_json(response, 500,
               json{
@@ -652,7 +895,8 @@ void handle_post_message(const httplib::Request &request,
   }
   send_json(response, 201,
             json{
-              {"id", new_message_id}
+              {    "id", new_message_id},
+              {"status",         status}
   });
 }
 
@@ -675,6 +919,35 @@ void handle_get_messages(const httplib::Request &request,
             list_messages_json(database.handle(),
                                "approved", false,
                                page_filter));
+}
+
+// The newest published messages across every page, so one
+// can be found and replied to. Admin only, since it carries
+// the private fields too
+void handle_get_recent_messages(
+  const httplib::Request &request,
+  httplib::Response      &response) {
+  const size_t default_limit = 20;
+  const size_t max_limit     = 100;
+  std::string limit_text = request.get_param_value("limit");
+  size_t      limit =
+    is_valid_id(limit_text)
+      ? std::min<size_t>(std::stoull(limit_text), max_limit)
+      : default_limit;
+
+  SqliteConnection database(messages_db_file_path);
+  if (!open_database_or_send_error(database, response)) {
+    return;
+  }
+
+  json published_messages = list_messages_json(
+    database.handle(), "approved", true, "");
+  json newest_messages = json::array();
+  for (const json &message : published_messages) {
+    if (newest_messages.size() >= limit) { break; }
+    newest_messages.push_back(message);
+  }
+  send_json(response, 200, newest_messages);
 }
 
 void handle_get_pending_messages(
@@ -760,6 +1033,7 @@ bool init_messages_db() {
     "  replied_at    TEXT,"
     "  ip_hash       TEXT NOT NULL,"
     "  page          TEXT NOT NULL DEFAULT 'guestbook',"
+    "  flag_reason   TEXT,"
     "  created_at    TEXT NOT NULL DEFAULT "
     "(datetime('now'))"
     ");";
@@ -768,14 +1042,21 @@ bool init_messages_db() {
     "messages(ip_hash, created_at);";
   return database.is_open() &&
          execute_sql(database.handle(), create_table_sql) &&
-         execute_sql(database.handle(), create_index_sql);
+         execute_sql(database.handle(), create_index_sql) &&
+         add_column_if_missing(database.handle(),
+                               "messages", "flag_reason",
+                               "TEXT");
 }
 
 void register_message_routes(httplib::Server &server) {
+  server.Get("/api/messages/token",
+             handle_get_message_token);
   server.Post("/api/messages", handle_post_message);
   server.Get("/api/messages", handle_get_messages);
   server.Get("/api/messages/pending",
              require_admin(handle_get_pending_messages));
+  server.Get("/api/messages/recent",
+             require_admin(handle_get_recent_messages));
   server.Post("/api/messages/:id/approve",
               require_admin(handle_approve_message));
   server.Post("/api/messages/:id/reject",
@@ -1006,14 +1287,18 @@ std::string
 // Redirects are followed by hand so every hop is checked,
 // and the client is pinned to the checked address so a
 // second DNS lookup cannot swap in a private one. One size
-// cap and one deadline cover the whole chain
+// cap and one deadline cover the whole chain. final_status
+// tells the caller a page that is gone (404, 410) from one
+// that could not be reached
 std::optional<std::string>
-  fetch_url_body(const std::string &start_url) {
+  fetch_url_body(const std::string &start_url,
+                 int               *final_status) {
   const int  max_redirects = 3;
   const auto fetch_deadline =
     std::chrono::steady_clock::now() +
     std::chrono::seconds(max_fetch_seconds);
   std::string current_url = start_url;
+  if (final_status) { *final_status = 0; }
 
   for (int redirect_count = 0;
        redirect_count <= max_redirects; redirect_count++) {
@@ -1055,6 +1340,7 @@ std::optional<std::string>
       });
     if (!fetch_result) { return std::nullopt; }
     int status_code = fetch_result->status;
+    if (final_status) { *final_status = status_code; }
     if (status_code == 200) { return response_body; }
 
     bool is_redirect =
@@ -1751,7 +2037,8 @@ std::string extract_content_excerpt(
   return excerpt_text.substr(0, cut_position) + "…";
 }
 
-// ---------- webmentions: storage, handlers and routes
+// ---------- webmentions: storage, queue, handlers and
+// routes
 // ----------
 
 // Any page on this site can receive a mention. Only the API
@@ -1764,16 +2051,36 @@ bool is_webmention_target_page(
            "/api/");
 }
 
+// Hugo writes every page URL with a trailing slash, so the
+// stored spelling is the slash one unless the last segment
+// looks like a file (/notes.html). Rows stored before this
+// existed are still found, because reads try both spellings
+std::string
+  canonical_target_url(const std::string &target_url) {
+  std::string page_url =
+    target_url.substr(0, target_url.find('#'));
+  if (page_url == site_base_url) { return page_url + "/"; }
+
+  bool has_query = page_url.find('?') != std::string::npos;
+  bool ends_with_slash = page_url.back() == '/';
+  std::string last_segment =
+    page_url.substr(page_url.rfind('/') + 1);
+  bool last_segment_is_file =
+    last_segment.find('.') != std::string::npos;
+  if (has_query || ends_with_slash ||
+      last_segment_is_file) {
+    return page_url;
+  }
+  return page_url + "/";
+}
+
 // A sender may write the same page with or without a
 // trailing slash, so reuse the spelling already stored
 std::string find_stored_source_spelling(
   sqlite3 *database_handle, const std::string &source_url,
   const std::string &target_page_url) {
-  bool        has_trailing_slash = source_url.back() == '/';
   std::string other_spelling =
-    has_trailing_slash
-      ? source_url.substr(0, source_url.size() - 1)
-      : source_url + "/";
+    alternate_trailing_slash_spelling(source_url);
   SqliteStatement statement(
     database_handle,
     "SELECT source FROM webmention_log WHERE target = ? "
@@ -1793,33 +2100,221 @@ std::string find_stored_source_spelling(
          : source_url;
 }
 
+int count_queued_webmentions(sqlite3 *database_handle) {
+  SqliteStatement statement(
+    database_handle,
+    "SELECT COUNT(*) FROM webmention_queue WHERE status = "
+    "'queued'");
+  if (!statement.is_prepared()) { return 0; }
+
+  return statement.step_row() ? statement.column_int(0) : 0;
+}
+
+// A pair that is already waiting is left alone, and one
+// that was checked a moment ago is not checked again, so
+// sending the same webmention over and over cannot make the
+// worker fetch the same page over and over. Either way the
+// sender gets the same answer
+bool queue_webmention(sqlite3           *database_handle,
+                      const std::string &source_url,
+                      const std::string &target_url,
+                      const std::string &visitor_ip_hash) {
+  SqliteStatement statement(
+    database_handle,
+    "INSERT INTO webmention_queue (source, target, "
+    "ip_hash) "
+    "VALUES (?, ?, ?) "
+    "ON CONFLICT(source, target) DO UPDATE SET "
+    "status = 'queued', ip_hash = excluded.ip_hash, "
+    "created_at = datetime('now') "
+    "WHERE webmention_queue.status IN ('done', 'failed') "
+    "AND webmention_queue.created_at < datetime('now', '-" +
+      std::to_string(webmention_requeue_cooldown_minutes) +
+      " minutes')");
+  if (!statement.is_prepared()) { return false; }
+
+  statement.bind_text(1, source_url);
+  statement.bind_text(2, target_url);
+  statement.bind_text(3, visitor_ip_hash);
+  return statement.execute();
+}
+
+// Marks the row as verifying before the fetch, so a page
+// that crashes the parser is not picked up again after the
+// restart (init_webmention_db fails whatever was left)
+std::optional<QueuedWebmention>
+  claim_next_queued_webmention(sqlite3 *database_handle) {
+  QueuedWebmention queued;
+  {
+    SqliteStatement statement(
+      database_handle,
+      "SELECT id, source, target, ip_hash FROM "
+      "webmention_queue WHERE status = 'queued' "
+      "ORDER BY created_at, id LIMIT 1");
+    if (!statement.is_prepared() || !statement.step_row()) {
+      return std::nullopt;
+    }
+
+    auto read_text = [&statement](int column_index) {
+      json column_text =
+        statement.column_text_or_null(column_index);
+      return column_text.is_string()
+             ? column_text.get<std::string>()
+             : std::string();
+    };
+    queued.id      = statement.column_int64(0);
+    queued.source  = read_text(1);
+    queued.target  = read_text(2);
+    queued.ip_hash = read_text(3);
+  }
+
+  SqliteStatement claim_statement(
+    database_handle,
+    "UPDATE webmention_queue SET status = 'verifying' "
+    "WHERE id = ? AND status = 'queued'");
+  if (!claim_statement.is_prepared()) {
+    return std::nullopt;
+  }
+
+  claim_statement.bind_int64(1, queued.id);
+  if (!claim_statement
+         .execute_and_check_any_row_changed()) {
+    return std::nullopt;
+  }
+  return queued;
+}
+
+bool finish_queued_webmention(
+  sqlite3 *database_handle, sqlite3_int64 queue_id,
+  const std::string &final_status) {
+  SqliteStatement statement(
+    database_handle,
+    "UPDATE webmention_queue SET status = ? WHERE id = ?");
+  if (!statement.is_prepared()) { return false; }
+
+  statement.bind_text(1, final_status);
+  statement.bind_int64(2, queue_id);
+  return statement.execute();
+}
+
+// Replies and mentions from other sources of the same host,
+// not counting this one, so re-checking a page does not
+// count against itself
+int count_recent_mentions_from_host(
+  sqlite3 *database_handle, const std::string &source_url) {
+  ParsedUrl parsed_source = parse_url(source_url);
+  if (!parsed_source.parsed_ok) { return 0; }
+
+  SqliteStatement statement(
+    database_handle,
+    "SELECT COUNT(*) FROM webmention_log WHERE "
+    "(instr(source, ?) = 1 OR instr(source, ?) = 1) "
+    "AND source != ? AND type IN ('reply', 'mention') "
+    "AND created_at > datetime('now', '-1 day')");
+  if (!statement.is_prepared()) { return 0; }
+
+  statement.bind_text(1,
+                      "http://" + parsed_source.host + "/");
+  statement.bind_text(2, "https://" + parsed_source.host +
+                           "/");
+  statement.bind_text(3, source_url);
+  return statement.step_row() ? statement.column_int(0) : 0;
+}
+
+// An empty string means nothing looked wrong. Likes and
+// reposts carry no text of their own, so only the author's
+// name is checked for them
+std::string find_webmention_spam_reason(
+  sqlite3             *database_handle,
+  const std::string   &relationship_type,
+  const std::string   &source_url,
+  const MentionAuthor &author,
+  const std::string   &content_excerpt) {
+  if (contains_link_text(author.display_name)) {
+    return "link in author name";
+  }
+
+  bool is_like_or_repost = relationship_type == "like" ||
+                           relationship_type == "repost";
+  if (is_like_or_repost) { return ""; }
+
+  if (contains_link_text(content_excerpt)) {
+    return "link in excerpt";
+  }
+  if (count_recent_mentions_from_host(database_handle,
+                                      source_url) >=
+      max_mentions_per_host_per_day) {
+    return "many mentions from one host";
+  }
+  return "";
+}
+
+// A source that is gone or no longer links is rejected
+// rather than deleted, and the reason lets a returning
+// source be published again (see upsert_webmention_record)
+bool mark_webmention_source_gone(
+  sqlite3 *database_handle, const std::string &source_url,
+  const std::string &target_page_url) {
+  std::string stored_source = find_stored_source_spelling(
+    database_handle, source_url, target_page_url);
+  SqliteStatement statement(
+    database_handle,
+    "UPDATE webmention_log SET status = 'rejected', "
+    "flag_reason = 'source gone' WHERE source = ? AND "
+    "target = ? AND status != 'rejected'");
+  if (!statement.is_prepared()) { return false; }
+
+  statement.bind_text(1, stored_source);
+  statement.bind_text(2, target_page_url);
+  return statement.execute();
+}
+
+// When the entry is unchanged its stored status stands, so
+// a mention you approved or rejected by hand keeps that
+// decision when the sender sends it again. A changed entry
+// takes the new decision, so an edit cannot keep an old
+// approval. A rejection for a vanished source is the one
+// that does not stick, so the mention returns with the page
 bool upsert_webmention_record(
   sqlite3 *database_handle, const std::string &source_url,
   const std::string   &target_url,
   const std::string   &relationship_type,
   const MentionAuthor &author,
   const std::string   &content_excerpt,
-  const std::string   &visitor_ip_hash) {
-  SqliteStatement statement(
-    database_handle,
+  const std::string   &visitor_ip_hash,
+  const std::string   &status,
+  const std::string   &flag_reason) {
+  const std::string source_came_back =
+    "webmention_log.status = 'rejected' "
+    "AND webmention_log.flag_reason IS 'source gone'";
+  const std::string entry_unchanged =
+    "webmention_log.type = excluded.type "
+    "AND webmention_log.author_name IS "
+    "excluded.author_name "
+    "AND webmention_log.author_url IS excluded.author_url "
+    "AND webmention_log.content IS excluded.content";
+  const std::string insert_sql =
     "INSERT INTO webmention_log (source, target, type, "
     "author_name, author_url, author_photo, content, "
-    "ip_hash) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+    "status, flag_reason, ip_hash) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
     "ON CONFLICT(source, target) DO UPDATE SET "
     "type = excluded.type, author_name = "
     "excluded.author_name, "
     "author_url = excluded.author_url, author_photo = "
     "excluded.author_photo, "
     "content = excluded.content, "
-    "status = CASE WHEN webmention_log.type = "
-    "excluded.type "
-    "AND webmention_log.author_name IS "
-    "excluded.author_name "
-    "AND webmention_log.author_url IS excluded.author_url "
-    "AND webmention_log.content IS excluded.content "
-    "THEN webmention_log.status ELSE 'pending' END, "
-    "created_at = datetime('now')");
+    "status = CASE WHEN " +
+    source_came_back + " THEN excluded.status WHEN " +
+    entry_unchanged +
+    " THEN webmention_log.status ELSE excluded.status END, "
+    "flag_reason = CASE WHEN " +
+    source_came_back + " THEN excluded.flag_reason WHEN " +
+    entry_unchanged +
+    " THEN webmention_log.flag_reason "
+    "ELSE excluded.flag_reason END, "
+    "created_at = datetime('now')";
+  SqliteStatement statement(database_handle, insert_sql);
   if (!statement.is_prepared()) { return false; }
 
   statement.bind_text(1, source_url);
@@ -1829,22 +2324,32 @@ bool upsert_webmention_record(
   statement.bind_optional_text(5, author.profile_url);
   statement.bind_optional_text(6, author.photo_url);
   statement.bind_optional_text(7, content_excerpt);
-  statement.bind_text(8, visitor_ip_hash);
+  statement.bind_text(8, status);
+  statement.bind_optional_text(9, flag_reason);
+  statement.bind_text(10, visitor_ip_hash);
   return statement.execute();
 }
 
+// Both slash spellings of the target are matched, since
+// rows stored before targets were made canonical may use
+// either. The photo is only passed on when it is an https
+// URL
 json list_webmentions_json(
   sqlite3           *database_handle,
   const std::string &status_filter,
-  const std::string &target_url_filter) {
+  const std::string &target_url_filter,
+  bool               include_private_fields) {
   json mentions_json     = json::array();
   bool has_target_filter = !target_url_filter.empty();
 
   std::string sql_query =
     "SELECT id, source, target, type, author_name, "
-    "author_url, content, created_at "
+    "author_url, content, created_at, author_photo, "
+    "flag_reason "
     "FROM webmention_log WHERE status = ?";
-  if (has_target_filter) { sql_query += " AND target = ?"; }
+  if (has_target_filter) {
+    sql_query += " AND target IN (?, ?)";
+  }
   sql_query += " ORDER BY created_at DESC";
 
   SqliteStatement statement(database_handle, sql_query);
@@ -1853,6 +2358,9 @@ json list_webmentions_json(
   statement.bind_text(1, status_filter);
   if (has_target_filter) {
     statement.bind_text(2, target_url_filter);
+    statement.bind_text(
+      3,
+      alternate_trailing_slash_spelling(target_url_filter));
   }
 
   while (statement.step_row()) {
@@ -1868,6 +2376,18 @@ json list_webmentions_json(
     mention["content"] = statement.column_text_or_null(6);
     mention["created_at"] =
       statement.column_text_or_null(7);
+
+    json author_photo = statement.column_text_or_null(8);
+    bool photo_is_https =
+      author_photo.is_string() &&
+      is_https_url(author_photo.get<std::string>());
+    mention["author_photo"] =
+      photo_is_https ? author_photo : json(nullptr);
+
+    if (include_private_fields) {
+      mention["flag_reason"] =
+        statement.column_text_or_null(9);
+    }
     mentions_json.push_back(mention);
   }
   return mentions_json;
@@ -1886,6 +2406,133 @@ bool set_webmention_status(sqlite3      *database_handle,
   return statement.execute_and_check_any_row_changed();
 }
 
+// Verifies one queued webmention and decides what happens
+// to it. Likes and reposts that check out are published.
+// Replies and mentions are too, unless something looks like
+// spam, in which case they wait as pending for a look. A
+// source that is gone or no longer links takes the stored
+// mention down. A source that could not be reached changes
+// nothing
+void process_queued_webmention(
+  const QueuedWebmention &queued) {
+  SqliteConnection database(webmention_db_file_path);
+  if (!database.is_open()) { return; }
+
+  int                        fetch_status = 0;
+  std::optional<std::string> source_page_html =
+    fetch_url_body(queued.source, &fetch_status);
+  size_t link_position =
+    source_page_html ? find_link_to_target(
+                         *source_page_html, queued.target)
+                     : std::string::npos;
+  std::string target_page_url =
+    canonical_target_url(queued.target);
+
+  if (link_position == std::string::npos) {
+    bool source_is_gone = source_page_html.has_value() ||
+                          fetch_status == 404 ||
+                          fetch_status == 410;
+    if (source_is_gone) {
+      mark_webmention_source_gone(
+        database.handle(), queued.source, target_page_url);
+    }
+    finish_queued_webmention(database.handle(), queued.id,
+                             "failed");
+    return;
+  }
+
+  std::string relationship_type =
+    classify_mention_relationship_type(*source_page_html,
+                                       link_position);
+  MentionAuthor author =
+    extract_author(*source_page_html, link_position);
+  author.profile_url =
+    make_absolute_url(queued.source, author.profile_url);
+  author.photo_url =
+    make_absolute_url(queued.source, author.photo_url);
+  if (!is_https_url(author.photo_url)) {
+    author.photo_url.clear();
+  }
+  std::string content_excerpt =
+    extract_content_excerpt(*source_page_html);
+
+  std::string flag_reason = find_webmention_spam_reason(
+    database.handle(), relationship_type, queued.source,
+    author, content_excerpt);
+  std::string status =
+    flag_reason.empty() ? "approved" : "pending";
+  std::string stored_source_url =
+    find_stored_source_spelling(
+      database.handle(), queued.source, target_page_url);
+
+  bool saved = upsert_webmention_record(
+    database.handle(), stored_source_url, target_page_url,
+    relationship_type, author, content_excerpt,
+    queued.ip_hash, status, flag_reason);
+  finish_queued_webmention(database.handle(), queued.id,
+                           saved ? "done" : "failed");
+}
+
+// Returns false when there was nothing to do. The parsers
+// read untrusted pages by hand, so an exception from one
+// must not take the worker thread, and with it the server,
+// down: the entry is failed and the worker moves on
+bool process_next_queued_webmention() {
+  std::optional<QueuedWebmention> queued;
+  {
+    SqliteConnection database(webmention_db_file_path);
+    if (!database.is_open()) { return false; }
+    queued =
+      claim_next_queued_webmention(database.handle());
+  }
+  if (!queued) { return false; }
+
+  try {
+    process_queued_webmention(*queued);
+  } catch (...) {
+    SqliteConnection database(webmention_db_file_path);
+    if (database.is_open()) {
+      finish_queued_webmention(database.handle(),
+                               queued->id, "failed");
+    }
+  }
+  return true;
+}
+
+// Finished entries stay for a day, which is longer than the
+// hourly limit looks back, so failed attempts keep counting
+void prune_old_webmention_queue_rows() {
+  SqliteConnection database(webmention_db_file_path);
+  if (!database.is_open()) { return; }
+
+  execute_sql(
+    database.handle(),
+    "DELETE FROM webmention_queue WHERE status IN "
+    "('done', 'failed') AND created_at < "
+    "datetime('now', '-1 day')");
+}
+
+void run_webmention_worker() {
+  const auto prune_interval = std::chrono::hours(1);
+  auto next_prune_time = std::chrono::steady_clock::now();
+  while (true) {
+    if (process_next_queued_webmention()) { continue; }
+
+    if (std::chrono::steady_clock::now() >=
+        next_prune_time) {
+      prune_old_webmention_queue_rows();
+      next_prune_time =
+        std::chrono::steady_clock::now() + prune_interval;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(
+      webmention_worker_idle_milliseconds));
+  }
+}
+
+// Only what can be checked without fetching is checked
+// here. The source is fetched later by the worker, so a
+// sender sees 202 whether or not the source links to the
+// target
 void handle_post_webmention(const httplib::Request &request,
                             httplib::Response &response) {
   std::string source_url =
@@ -1925,6 +2572,13 @@ void handle_post_webmention(const httplib::Request &request,
     });
     return;
   }
+  if (!parse_fetch_target(source_url)) {
+    send_json(response, 400,
+              json{
+                {"error", "source is not an http(s) url"}
+    });
+    return;
+  }
 
   std::string visitor_ip_hash =
     get_visitor_ip_hash(request);
@@ -1935,48 +2589,23 @@ void handle_post_webmention(const httplib::Request &request,
   }
 
   if (too_many_recent_submissions(
-        database.handle(), "webmention_log",
+        database.handle(), "webmention_queue",
         visitor_ip_hash, max_webmentions_per_hour)) {
     response.status = 429;
     return;
   }
-
-  std::optional<std::string> source_page_html =
-    fetch_url_body(source_url);
-  size_t link_position =
-    source_page_html
-      ? find_link_to_target(*source_page_html, target_url)
-      : std::string::npos;
-  if (link_position == std::string::npos) {
-    send_json(
-      response, 400,
-      json{
-        {"error", "source does not link to target"}
+  if (count_queued_webmentions(database.handle()) >=
+      max_queued_webmentions) {
+    response.set_header("Retry-After", "60");
+    send_json(response, 503,
+              json{
+                {"error", "queue_full"}
     });
     return;
   }
 
-  std::string relationship_type =
-    classify_mention_relationship_type(*source_page_html,
-                                       link_position);
-  MentionAuthor author =
-    extract_author(*source_page_html, link_position);
-  author.profile_url =
-    make_absolute_url(source_url, author.profile_url);
-  author.photo_url =
-    make_absolute_url(source_url, author.photo_url);
-  std::string content_excerpt =
-    extract_content_excerpt(*source_page_html);
-  std::string target_page_url =
-    target_url.substr(0, target_url.find('#'));
-  std::string stored_source_url =
-    find_stored_source_spelling(
-      database.handle(), source_url, target_page_url);
-  bool saved = upsert_webmention_record(
-    database.handle(), stored_source_url, target_page_url,
-    relationship_type, author, content_excerpt,
-    visitor_ip_hash);
-  if (!saved) {
+  if (!queue_webmention(database.handle(), source_url,
+                        target_url, visitor_ip_hash)) {
     send_json(response, 500,
               json{
                 {"error", "db_write_failed"}
@@ -1996,10 +2625,12 @@ void handle_get_webmentions(const httplib::Request &request,
   if (!open_database_or_send_error(database, response)) {
     return;
   }
+  response.set_header("Cache-Control",
+                      "public, max-age=60");
   send_json(response, 200,
             list_webmentions_json(
               database.handle(), "approved",
-              request.get_param_value("target")));
+              request.get_param_value("target"), false));
 }
 
 void handle_get_pending_webmentions(
@@ -2011,7 +2642,7 @@ void handle_get_pending_webmentions(
   }
   send_json(response, 200,
             list_webmentions_json(database.handle(),
-                                  "pending", ""));
+                                  "pending", "", true));
 }
 
 void handle_set_webmention_status(
@@ -2033,6 +2664,9 @@ void handle_set_webmention_status(
       : 404;
 }
 
+// Anything left verifying was interrupted by a restart or a
+// crash. It is failed instead of retried, so a page that
+// brings the process down cannot do it again on every start
 bool init_webmention_db() {
   SqliteConnection database(webmention_db_file_path);
   const char      *create_table_sql =
@@ -2046,6 +2680,7 @@ bool init_webmention_db() {
     "  author_photo TEXT,"
     "  content      TEXT,"
     "  status       TEXT NOT NULL DEFAULT 'pending',"
+    "  flag_reason  TEXT,"
     "  ip_hash      TEXT NOT NULL,"
     "  created_at   TEXT NOT NULL DEFAULT "
     "(datetime('now')),"
@@ -2055,9 +2690,41 @@ bool init_webmention_db() {
     "CREATE INDEX IF NOT EXISTS "
     "idx_webmention_target_status ON "
     "webmention_log(target, status);";
+  const char *create_queue_sql =
+    "CREATE TABLE IF NOT EXISTS webmention_queue ("
+    "  id         INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "  source     TEXT NOT NULL,"
+    "  target     TEXT NOT NULL,"
+    "  status     TEXT NOT NULL DEFAULT 'queued',"
+    "  ip_hash    TEXT NOT NULL,"
+    "  created_at TEXT NOT NULL DEFAULT "
+    "(datetime('now')),"
+    "  UNIQUE(source, target)"
+    ");";
+  const char *create_queue_status_index_sql =
+    "CREATE INDEX IF NOT EXISTS "
+    "idx_webmention_queue_status ON "
+    "webmention_queue(status, created_at);";
+  const char *create_queue_ip_index_sql =
+    "CREATE INDEX IF NOT EXISTS "
+    "idx_webmention_queue_ip_created ON "
+    "webmention_queue(ip_hash, created_at);";
+  const char *fail_interrupted_checks_sql =
+    "UPDATE webmention_queue SET status = 'failed' WHERE "
+    "status = 'verifying';";
   return database.is_open() &&
          execute_sql(database.handle(), create_table_sql) &&
-         execute_sql(database.handle(), create_index_sql);
+         execute_sql(database.handle(), create_index_sql) &&
+         add_column_if_missing(database.handle(),
+                               "webmention_log",
+                               "flag_reason", "TEXT") &&
+         execute_sql(database.handle(), create_queue_sql) &&
+         execute_sql(database.handle(),
+                     create_queue_status_index_sql) &&
+         execute_sql(database.handle(),
+                     create_queue_ip_index_sql) &&
+         execute_sql(database.handle(),
+                     fail_interrupted_checks_sql);
 }
 
 void register_webmention_routes(httplib::Server &server) {
@@ -2096,6 +2763,19 @@ int main() {
       << "lorekeeper: LOREKEEPER_ADMIN_TOKEN is not set, "
          "every admin route will answer 403\n";
   }
+  if (ip_hash_secret.empty()) {
+    std::cerr
+      << "lorekeeper: LOREKEEPER_IP_HASH_SECRET is not "
+         "set, "
+         "ip hashes are plain SHA-256 and message tokens "
+         "are off\n";
+  }
+  if (message_token_required) {
+    std::cerr << "lorekeeper: message tokens are required, "
+                 "the forms must send one\n";
+  }
+
+  std::thread(run_webmention_worker).detach();
 
   httplib::Server server;
   server.set_payload_max_length(max_request_body_bytes);
