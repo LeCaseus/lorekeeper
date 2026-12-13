@@ -2,7 +2,7 @@
 
 `ghcr.io/lecaseus/lorekeeper`
 
-![version](https://img.shields.io/github/v/release/LeCaseus/lorekeeper)
+![GitHub Tag](https://img.shields.io/github/v/tag/lecaseus/lorekeeper)
 ![last commit](https://img.shields.io/github/last-commit/LeCaseus/lorekeeper)
 ![C++](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white)
 ![license](https://img.shields.io/github/license/LeCaseus/lorekeeper)
