@@ -9,7 +9,7 @@ COPY CMakeLists.txt .
 COPY vendor vendor
 COPY main.hpp main.cpp .
 
-RUN cmake -B build && cmake --build build
+RUN cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel
 
 # Runtime stage
 FROM fedora:latest
